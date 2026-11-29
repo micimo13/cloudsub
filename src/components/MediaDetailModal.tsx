@@ -1,0 +1,629 @@
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  ExternalLink,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { apiRequest, isSafeHttpHref } from '../lib/api';
+import type {
+  MediaCategory,
+  MediaRegion,
+  MediaType,
+  PanSouItem,
+  RankingItem,
+  Subscription,
+} from '../types/cloudsub';
+import { PosterArtwork } from './PosterArtwork';
+
+interface MediaDetailModalProps {
+  media: {
+    tmdb_id: number;
+    media_type: MediaType;
+    title: string;
+    year: string;
+    poster?: string;
+    overview?: string;
+  } | null;
+  subscription?: Subscription;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+export function MediaDetailModal({
+  media,
+  subscription,
+  onClose,
+  onRefresh,
+  onToast,
+}: MediaDetailModalProps) {
+  const [detail, setDetail] = useState<RankingItem | null>(null);
+  const [candidates, setCandidates] = useState<PanSouItem[]>([]);
+  const [loadingPs, setLoadingPs] = useState(false);
+  const [showAllPs, setShowAllPs] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [activePanel, setActivePanel] = useState<'resources' | 'rules'>('resources');
+
+  // Filter form state for existing subscription
+  const [alias, setAlias] = useState('');
+  const [includeWords, setIncludeWords] = useState('');
+  const [excludeWords, setExcludeWords] = useState('');
+  const [year, setYear] = useState('');
+  const [yearStrict, setYearStrict] = useState(false);
+  const [categoryOverride, setCategoryOverride] = useState<MediaCategory | ''>('');
+  const [region, setRegion] = useState<MediaRegion>('华语');
+
+  useEffect(() => {
+    if (!media) return;
+    setActivePanel('resources');
+    setDetail(null);
+    apiRequest<{ item: RankingItem }>(`/api/tmdb?type=${media.media_type}&id=${media.tmdb_id}`)
+      .then((res) => setDetail(res.item))
+      .catch(() => setDetail(null));
+  }, [media]);
+
+  useEffect(() => {
+    if (!media) return;
+    setLoadingPs(true);
+    apiRequest<{ items: PanSouItem[] }>(
+      `/api/pansou?kw=${encodeURIComponent(media.title)}&all=${showAllPs ? '1' : '0'}`
+    )
+      .then((res) => setCandidates(res.items || []))
+      .catch(() => setCandidates([]))
+      .finally(() => setLoadingPs(false));
+  }, [media, showAllPs]);
+
+  useEffect(() => {
+    if (subscription) {
+      setAlias(subscription.alias || '');
+      setIncludeWords(subscription.include_words || '');
+      setExcludeWords(subscription.exclude_words || '');
+      setYear(subscription.year || '');
+      setYearStrict(Boolean(subscription.year_strict));
+      setCategoryOverride(subscription.category_override || '');
+      setRegion(subscription.region || '华语');
+    }
+  }, [subscription]);
+
+  if (!media) return null;
+
+  const title = detail?.title || subscription?.official || subscription?.title || media.title || `TMDB #${media.tmdb_id}`;
+  const poster = detail?.poster || subscription?.poster || media.poster || '';
+  const overview = detail?.overview || subscription?.overview || media.overview || '暂无剧情简介。';
+
+  const handleSubscribe = async () => {
+    setBusyAction('sub');
+    try {
+      await apiRequest('/api/subscriptions', {
+        method: 'POST',
+        body: JSON.stringify({
+          tmdb_id: media.tmdb_id,
+          media_type: media.media_type,
+          title,
+          year: detail?.year || media.year,
+          poster,
+          overview,
+          alias: detail?.original_title || '',
+          genres: detail?.genres && detail.genres.length > 0 ? detail.genres : undefined,
+          region: detail?.region,
+        }),
+      });
+      onToast(`已订阅《${title}》并启动首次轮询`);
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePollNow = async () => {
+    if (!subscription) return;
+    setBusyAction('poll');
+    try {
+      const res = await apiRequest<{ msg: string }>('/api/run', {
+        method: 'POST',
+        body: JSON.stringify({ id: subscription.id }),
+      });
+      onToast(res.msg);
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleTogglePause = async () => {
+    if (!subscription) return;
+    const nextStatus = subscription.status === 'paused' ? 'active' : 'paused';
+    setBusyAction('pause');
+    try {
+      await apiRequest('/api/subscriptions/update', {
+        method: 'POST',
+        body: JSON.stringify({ id: subscription.id, status: nextStatus }),
+      });
+      onToast(nextStatus === 'paused' ? '已暂停轮询' : '已恢复追更');
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!subscription) return;
+    setBusyAction('delete');
+    try {
+      await apiRequest('/api/subscriptions/delete', {
+        method: 'POST',
+        body: JSON.stringify({ id: subscription.id }),
+      });
+      onToast(`已删除订阅《${title}》`);
+      await onRefresh();
+      onClose();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveRules = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!subscription) return;
+    setBusyAction('rules');
+    try {
+      await apiRequest('/api/subscriptions/update', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: subscription.id,
+          alias,
+          include_words: includeWords,
+          exclude_words: excludeWords,
+          year,
+          year_strict: yearStrict,
+          category_override: categoryOverride,
+          region,
+        }),
+      });
+      onToast('订阅筛选规则与归档分区已保存');
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleTransfer = async (item: PanSouItem) => {
+    setBusyAction(item.id);
+    try {
+      const res = await apiRequest<{ msg: string }>('/api/transfer', {
+        method: 'POST',
+        body: JSON.stringify({
+          sub_id: subscription?.id || 0,
+          tmdb_id: media.tmdb_id,
+          media_type: media.media_type,
+          title,
+          year: detail?.year || media.year,
+          genres:
+            detail?.genres && detail.genres.length > 0 ? detail.genres : subscription?.genres || undefined,
+          region: detail?.region || subscription?.region,
+          cloud: item.cloud,
+          url: item.url,
+          pw: item.pw,
+          note: item.note,
+          score: item.score,
+        }),
+      });
+      onToast(res.msg);
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
+      <div
+        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top bar */}
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+          <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
+            <span>{media.media_type === 'movie' ? '电影详情' : '剧集详情'}</span>
+            <span aria-hidden="true">/</span>
+            <span className="font-mono tabular-nums">TMDB #{media.tmdb_id}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-2 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            aria-label="关闭窗口"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-6">
+          <div className="flex flex-col gap-6 sm:flex-row">
+            <PosterArtwork
+              src={poster}
+              title={title}
+              year={detail?.year || media.year}
+              mediaType={media.media_type}
+              className="aspect-[3/4] w-36 shrink-0 rounded-lg border border-slate-200 dark:border-slate-800"
+            />
+            <div className="min-w-0 flex-1 space-y-4">
+              <div>
+                <h2 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
+                  {title}
+                </h2>
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-mono tabular-nums">{detail?.year || media.year || '—'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{media.media_type === 'movie' ? '电影' : '剧集'}</span>
+                  {detail?.vote ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">TMDB {detail.vote.toFixed(1)}</span>
+                    </>
+                  ) : null}
+                  {detail?.genres && detail.genres.length > 0 ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{detail.genres.join(' / ')}</span>
+                    </>
+                  ) : null}
+                  {detail?.runtime ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">{detail.runtime} 分钟</span>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+
+              <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+                {overview}
+              </p>
+
+              {/* Episode Coverage Strip for Subscriptions */}
+              {subscription && (
+                <div className="grid grid-cols-2 gap-4 border-y border-slate-200 py-3 sm:grid-cols-4 dark:border-slate-800">
+                  <div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">当前状态</div>
+                    <div className="mt-0.5 text-sm font-medium text-slate-900 dark:text-slate-100">
+                      {subscription.state_detail}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">库中已有 / 应有</div>
+                    <div className="mt-0.5 font-mono text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100">
+                      {subscription.have_eps} / {subscription.total_eps} 集
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">待补缺集</div>
+                    <div
+                      className={`mt-0.5 font-mono text-sm font-medium tabular-nums ${
+                        subscription.missing_eps > 0
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {subscription.missing_eps} 集
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">特别篇 (S0)</div>
+                    <div className="mt-0.5 font-mono text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100">
+                      {subscription.special_eps} 集
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Action Controls */}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {!subscription ? (
+                  <button
+                    type="button"
+                    disabled={busyAction === 'sub'}
+                    onClick={handleSubscribe}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    {busyAction === 'sub' ? '订阅中…' : '一键订阅'}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyAction === 'poll'}
+                      onClick={handlePollNow}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${busyAction === 'poll' ? 'animate-spin' : ''}`} />
+                      立即轮询
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction === 'pause'}
+                      onClick={handleTogglePause}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      {subscription.status === 'paused' ? (
+                        <>
+                          <Play className="h-3.5 w-3.5" />
+                          恢复追更
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="h-3.5 w-3.5" />
+                          暂停轮询
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction === 'delete'}
+                      onClick={handleDelete}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3.5 py-2 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 whitespace-nowrap shrink-0 dark:border-rose-900/60 dark:bg-slate-900 dark:text-rose-400 dark:hover:bg-rose-950/50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      移除订阅
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Sub-navigation inside modal */}
+          <div className="mt-6 flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
+            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => setActivePanel('resources')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  activePanel === 'resources'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                <Search className="h-3.5 w-3.5" />
+                PanSou 网盘资源
+              </button>
+              {subscription && (
+                <button
+                  type="button"
+                  onClick={() => setActivePanel('rules')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    activePanel === 'rules'
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  订阅筛选规则
+                </button>
+              )}
+            </div>
+
+            {activePanel === 'resources' && (
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                <input
+                  type="checkbox"
+                  checked={showAllPs}
+                  onChange={(e) => setShowAllPs(e.target.checked)}
+                  className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                />
+                显示已过滤噪声项
+              </label>
+            )}
+          </div>
+
+          {activePanel === 'resources' ? (
+            <div className="mt-4 divide-y divide-slate-200 dark:divide-slate-800">
+              {loadingPs ? (
+                <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                  正在检索 115 与阿里云盘候选并核验链接有效性…
+                </div>
+              ) : candidates.length === 0 ? (
+                <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                  暂无匹配的网盘资源，可勾选「显示已过滤噪声项」查看全部结果。
+                </div>
+              ) : (
+                candidates.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex flex-col justify-between gap-3 py-3.5 sm:flex-row sm:items-center"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {item.note}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        <span>{item.cloud === '115' ? '115 网盘' : '阿里云盘'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={
+                            item.valid === 'ok'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : item.valid === 'dead'
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                          }
+                        >
+                          {item.valid === 'ok' ? '链接有效' : item.valid === 'dead' ? '链接失效' : '未验活'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">匹配 {(item.score * 100).toFixed(0)}%</span>
+                        {item.size_gb ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">{item.size_gb} GB</span>
+                          </>
+                        ) : null}
+                        {item.pw ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">提取码 {item.pw}</span>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isSafeHttpHref(item.url) && (
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          原链
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        disabled={item.valid === 'dead' || busyAction === item.id}
+                        onClick={() => handleTransfer(item)}
+                        className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
+                      >
+                        {busyAction === item.id ? '转存中…' : item.cloud === 'aliyun' ? '秒传至 115' : '转存到 115'}
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleSaveRules} className="mt-4 space-y-4">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    别名 / 副标题（逗号分隔）
+                  </span>
+                  <input
+                    value={alias}
+                    onChange={(e) => setAlias(e.target.value)}
+                    placeholder="如：星海飞驰,年番4"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    年份与年份核验
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      value={year}
+                      onChange={(e) => setYear(e.target.value)}
+                      placeholder="2024"
+                      className="w-28 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={yearStrict}
+                        onChange={(e) => setYearStrict(e.target.checked)}
+                        className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      />
+                      严格核对年份
+                    </label>
+                  </div>
+                </label>
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    必须包含词（留空不限）
+                  </span>
+                  <input
+                    value={includeWords}
+                    onChange={(e) => setIncludeWords(e.target.value)}
+                    placeholder="如：4K,2160P"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    本订阅排除词
+                  </span>
+                  <input
+                    value={excludeWords}
+                    onChange={(e) => setExcludeWords(e.target.value)}
+                    placeholder="如：预告,解说,枪版"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    归档一级分类（国漫/动画可手动锁定）
+                  </span>
+                  <select
+                    value={categoryOverride}
+                    onChange={(e) => setCategoryOverride(e.target.value as MediaCategory | '')}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    <option value="">自动识别（TMDB 流派 + 国漫特征）</option>
+                    <option value="动漫">动漫</option>
+                    <option value="剧集">剧集</option>
+                    <option value="电影">电影</option>
+                    <option value="纪录片">纪录片</option>
+                  </select>
+                </label>
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    产地二级分区（决定国产动画 / 日漫 / 国产剧等）
+                  </span>
+                  <select
+                    value={region}
+                    onChange={(e) => setRegion(e.target.value as MediaRegion)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    <option value="华语">华语（国产动画 / 国产剧 / 华语电影）</option>
+                    <option value="日韩">日韩（日本动漫 / 日韩剧 / 日韩电影）</option>
+                    <option value="欧美">欧美（欧美动画 / 欧美剧 / 欧美电影）</option>
+                    <option value="其他">其他</option>
+                  </select>
+                </label>
+              </div>
+              <div className="flex items-center justify-between pt-2">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  资源标题包含 <code className="font-mono">tmdb={media.tmdb_id}</code> 时将直接命中最高优先级。
+                </p>
+                <button
+                  type="submit"
+                  disabled={busyAction === 'rules'}
+                  className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
+                >
+                  {busyAction === 'rules' ? '保存中…' : '保存筛选规则'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

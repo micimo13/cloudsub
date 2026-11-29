@@ -1,0 +1,357 @@
+export type MediaType = 'movie' | 'tv';
+export type MediaCategory = '电影' | '剧集' | '动漫' | '纪录片';
+export type MediaRegion = '华语' | '欧美' | '日韩' | '其他';
+export type SubStatus = 'active' | 'done' | 'paused';
+export type CloudKind = '115' | 'aliyun';
+export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
+
+export interface PanCounts {
+  total: number;
+  by: Record<string, number>;
+}
+
+export interface RankingItem {
+  tmdb_id: number;
+  media_type: MediaType;
+  title: string;
+  original_title?: string;
+  year: string;
+  poster: string;
+  vote: number;
+  popularity: number;
+  overview: string;
+  genres: string[];
+  region?: MediaRegion;
+  runtime?: number;
+  seasons?: number;
+  episodes?: number;
+  cast?: string[];
+  res: PanCounts;
+}
+
+export interface Subscription {
+  id: number;
+  tmdb_id: number;
+  media_type: MediaType;
+  title: string;
+  official: string;
+  year: string;
+  poster: string;
+  overview: string;
+  genres: string[];
+  region: MediaRegion;
+  category_override?: MediaCategory | '';
+  status: SubStatus;
+  state: string;
+  state_detail: string;
+  alias: string;
+  include_words: string;
+  exclude_words: string;
+  year_strict: boolean;
+  total_eps: number;
+  have_eps: number;
+  missing_eps: number;
+  special_eps: number;
+  extra_list: string[];
+  py: string;
+  pyi: string;
+  created_at: number;
+  last_poll_at: number;
+}
+
+export interface PanSouItem {
+  id: string;
+  cloud: CloudKind;
+  url: string;
+  pw: string;
+  note: string;
+  datetime: string;
+  valid: 'ok' | 'dead' | 'unknown';
+  vmsg: string;
+  score: number;
+  size_gb?: number;
+  tags: string[];
+}
+
+export interface PendingItem {
+  id: number;
+  sub_id: number | null;
+  tmdb_id?: number;
+  media_type: MediaType;
+  title: string;
+  year: string;
+  poster: string;
+  cloud: CloudKind;
+  url: string;
+  pw: string;
+  note: string;
+  score: number;
+  reason: string;
+  ai_verdict: string;
+  state: 'wait' | 'done' | 'ignored' | 'failed';
+  created_at: number;
+}
+
+export interface SuspectItem {
+  id: number;
+  sub_id: number;
+  title: string;
+  year: string;
+  media_type: MediaType;
+  poster: string;
+  kind: 'miss' | 'skip';
+  rounds: number;
+  reason: string;
+  last_note: string;
+  updated_at: number;
+}
+
+export interface FoundRecord {
+  id: number;
+  sub_id: number;
+  sub_title: string;
+  cloud: CloudKind;
+  url: string;
+  pw: string;
+  note: string;
+  score: number;
+  matched: boolean;
+  transferred: boolean;
+  msg: string;
+  archive_path?: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface LibraryItem {
+  id: string;
+  tmdb_id: number;
+  title: string;
+  year: string;
+  media_type: MediaType;
+  category: MediaCategory;
+  sub_category: string;
+  poster: string;
+  library_path: string;
+  quality: string;
+  have_eps: number;
+  total_eps: number;
+  special_eps: number;
+  file_count: number;
+  size_gb: number;
+  emby_item_id: string;
+  updated_at: number;
+}
+
+export interface IngestedItem {
+  id: number;
+  tmdb_id?: number;
+  title: string;
+  media_type: MediaType;
+  category: MediaCategory;
+  sub_category: string;
+  archive_path: string;
+  quality: string;
+  episode_label?: string;
+  emby_refresh_status: '自动刷新成功' | '库读取同步' | '等待下次扫描';
+  ts: number;
+}
+
+export interface LogEntry {
+  id: number;
+  ts: number;
+  level: LogLevel;
+  stage: string;
+  msg: string;
+}
+
+export interface JobStatusItem {
+  key: string;
+  name: string;
+  interval_label: string;
+  enabled: boolean;
+  last_run_at: number;
+  last_status: 'ok' | 'warn' | 'idle';
+  last_summary: string;
+}
+
+export interface ArchiveLedgerEntry {
+  id: number;
+  sub_id: number;
+  sub_title: string;
+  original_name: string;
+  renamed_name: string;
+  category: MediaCategory;
+  sub_category: string;
+  archive_path: string;
+  special_routed: boolean;
+  emby_refreshed: boolean;
+  ts: number;
+}
+
+export interface CategoryDirConfig {
+  movie: string;
+  tv: string;
+  anime: string;
+  documentary: string;
+}
+
+export interface SafeConfig {
+  poll_interval_min: number;
+  min_score: number;
+  auto_transfer: boolean;
+  done_action: 'stop' | 'remove' | 'keep';
+  done_poll_hours: number;
+  cdir_cid: string;
+  cdir_path: string;
+  library_root_cid: string;
+  library_root_path: string;
+  category_dirs: CategoryDirConfig;
+  ali_parent_id: string;
+  ali_path: string;
+  ali_temp_keep_hours: number;
+  clean_115_days: number;
+  clean_ali_days: number;
+  lib_check: boolean;
+  emby_truth: boolean;
+  emby_auto_refresh: boolean;
+  emby_url: string;
+  strm_enable: boolean;
+  strm_dir: string;
+  strm_base_url: string;
+  strm_redirect_mode: '302' | 'proxy';
+  strm_cache_min: number;
+  strm_count?: number;
+  tmdb_base: string;
+  pansou_url: string;
+  exclude_words: string;
+  noise_words: string;
+  llm_base: string;
+  llm_model: string;
+  wecom_corpid: string;
+  wecom_agentid: string;
+  wecom_touser: string;
+  wecom_proxy: string;
+  public_url: string;
+  jobs_enable: boolean;
+  job_watchdog_min: number;
+  job_skipwatch_min: number;
+  job_audit_min: number;
+  job_clean_empty_min: number;
+  job_emby_sync_min: number;
+  job_daily_at: string;
+  job_ai_review_min: number;
+  job_lookback_min: number;
+  // Masked credential status flags (secrets never leave server)
+  has_115cookie: boolean;
+  p115_login_app: string;
+  p115_uid_masked: string;
+  has_ali: boolean;
+  has_tmdb_key: boolean;
+  has_emby_key: boolean;
+  has_llm_key: boolean;
+  has_wecom_secret: boolean;
+  ext_token_count: number;
+  ali_auth_circuit_open: boolean;
+  db_path?: string;
+}
+
+export interface P115DeviceOption {
+  id: string;
+  label: string;
+  group: '常用 / 小程序' | '桌面 / 网页' | '移动 / 平板 / 电视';
+  hint: string;
+  recommended?: boolean;
+}
+
+export interface Qr115InitResponse {
+  ok: boolean;
+  uid?: string;
+  time?: string | number;
+  sign?: string;
+  qrcode?: string;
+  qr_data_url?: string;
+  app?: string;
+  app_label?: string;
+  token_app?: string;
+  error?: string;
+}
+
+export interface Qr115StatusResponse {
+  status: -2 | -1 | 0 | 1 | 2;
+  saved?: boolean;
+  app?: string;
+  uid_masked?: string;
+  msg?: string;
+}
+
+export interface QrAliInitResponse {
+  ok: boolean;
+  t?: string;
+  ck?: string;
+  qrcode?: string;
+  qr_data_url?: string;
+  error?: string;
+}
+
+export interface QrAliStatusResponse {
+  status: string | null;
+  ok?: boolean;
+  msg?: string;
+}
+
+export interface CloudDirItem {
+  cid: string;
+  name: string;
+  count: number;
+}
+
+export interface MatcherGate {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface MatcherResult {
+  normalized_title: string;
+  stripped_note: string;
+  score: number;
+  passed_threshold: boolean;
+  verdict: 'auto_transfer' | 'pending_review' | 'rejected';
+  season: number;
+  episode: string | null;
+  is_special: boolean;
+  tags: Record<string, string[]>;
+  tag_string: string;
+  category: MediaCategory;
+  sub_category: string;
+  season_dir: string | null;
+  formatted_dir: string;
+  formatted_file: string;
+  archive_path: string;
+  quality_rank: number;
+  gates: MatcherGate[];
+}
+
+export interface AuditFinding {
+  id: string;
+  category: 'security' | 'reliability' | 'architecture' | 'ux';
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  title: string;
+  original_location: string;
+  issue_summary: string;
+  remediation: string;
+  status: 'fixed' | 'mitigated';
+}
+
+export interface AppStatePayload {
+  cfg: SafeConfig;
+  subs: Subscription[];
+  found: FoundRecord[];
+  logs: LogEntry[];
+  pending_count: number;
+  suspect_count: number;
+  library_count: number;
+  push_fail: string;
+  now: number;
+}

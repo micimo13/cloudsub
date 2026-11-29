@@ -1,0 +1,659 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Archive,
+  CheckCircle2,
+  ClipboardCheck,
+  Database,
+  Film,
+  Flame,
+  History,
+  Menu,
+  Moon,
+  RefreshCw,
+  ScrollText,
+  Settings,
+  ShieldCheck,
+  Sliders,
+  Sun,
+  Tv,
+  X,
+} from 'lucide-react';
+import { AuditView } from './components/AuditView';
+import { MatcherSandboxView } from './components/MatcherSandboxView';
+import { MediaDetailModal } from './components/MediaDetailModal';
+import { RankingsView } from './components/RankingsView';
+import { EmbyLibraryView, FoundView, LogsView } from './components/RecordsAndLogsViews';
+import { PendingView, SuspectView } from './components/ReviewQueueViews';
+import { SettingsView } from './components/SettingsView';
+import { SubscriptionsView } from './components/SubscriptionsView';
+import { apiRequest } from './lib/api';
+import type {
+  AppStatePayload,
+  IngestedItem,
+  MediaType,
+  PendingItem,
+  RankingItem,
+  Subscription,
+  SuspectItem,
+} from './types/cloudsub';
+
+type TabKey =
+  | 'rank'
+  | 'subs'
+  | 'done'
+  | 'pending'
+  | 'suspect'
+  | 'found'
+  | 'emby'
+  | 'sandbox'
+  | 'logs'
+  | 'settings'
+  | 'audit';
+
+interface ToastItem {
+  id: number;
+  msg: string;
+  tone: 'info' | 'error';
+}
+
+const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string }> = {
+  rank: {
+    group: '发现与追更',
+    title: '热门榜单',
+    subtitle: 'TMDB 本周趋势与高分口碑，实时展示 PanSou 115 / 阿里云盘资源数并支持一键订阅。',
+  },
+  subs: {
+    group: '发现与追更',
+    title: '追更订阅',
+    subtitle: '自动执行 PanSou 检索 → Emby 查重预洗版 → 转存 → 规范改名 → 自动分类归档并刷新 Emby。',
+  },
+  done: {
+    group: '发现与追更',
+    title: '已完结 / 已暂停',
+    subtitle: '正片已齐集的条目归档于此，按长周期检索高规格洗版并在 Emby 库缺失时自动回补。',
+  },
+  pending: {
+    group: '审核与流转',
+    title: '待确认队列',
+    subtitle: '仅收录分数擦边、9B 核验存疑或发现独立续作的高价值候选，确认后直接转存并自动分类归档。',
+  },
+  suspect: {
+    group: '审核与流转',
+    title: '疑似误判复核',
+    subtitle: '汇总连续 ≥2 轮被必含词/排除词跳过或未解析到集号的订阅，支持快速放宽规则。',
+  },
+  found: {
+    group: '审核与流转',
+    title: '转存记录',
+    subtitle: '追溯每条候选的匹配得分、闸口放行/拦截原因、115/阿里转存与分类归档结果。',
+  },
+  emby: {
+    group: '审核与流转',
+    title: 'Emby 媒体库',
+    subtitle: '直接读取并浏览 Emby 现有媒体库（电影/剧集/动漫/纪录片），同步追踪每次归档后的入库记录。',
+  },
+  sandbox: {
+    group: '运维与系统',
+    title: '匹配与分类沙盒',
+    subtitle: '端到端演练 6 步一体化流水线：规格标签提取、标题纠偏、Season 0 路由与四大分类归档路径。',
+  },
+  logs: {
+    group: '运维与系统',
+    title: '运行日志',
+    subtitle: '全链路分级结构化日志（DEBUG / INFO / WARN / ERROR），支持按阶段与关键字过滤。',
+  },
+  settings: {
+    group: '运维与系统',
+    title: '系统设置',
+    subtitle: '配置 115 媒体库根目录、电影/剧集/动漫/纪录片自动分类映射、Emby 自动刷新与定时巡检。',
+  },
+  audit: {
+    group: '运维与系统',
+    title: '代码审查与迁移报告',
+    subtitle: '记录对源仓 saltedfishjun/cloudsub 审查发现的安全、稳定性与一体化归档架构优化项。',
+  },
+};
+
+export default function App() {
+  const [tab, setTab] = useState<TabKey>('rank');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [dark, setDark] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return localStorage.getItem('cloudsub_theme') === 'dark';
+  });
+
+  const [state, setState] = useState<AppStatePayload | null>(null);
+  const [pendingItems, setPendingItems] = useState<PendingItem[]>([]);
+  const [suspectItems, setSuspectItems] = useState<SuspectItem[]>([]);
+  const [ingestedItems, setIngestedItems] = useState<IngestedItem[]>([]);
+  const [syncing, setSyncing] = useState(false);
+
+  const [detailTarget, setDetailTarget] = useState<{
+    tmdb_id: number;
+    media_type: MediaType;
+    title: string;
+    year: string;
+    poster?: string;
+    overview?: string;
+  } | null>(null);
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+    try {
+      localStorage.setItem('cloudsub_theme', dark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage failures inside sandboxed iframes
+    }
+  }, [dark]);
+
+  const pushToast = useCallback((msg: string, tone: 'info' | 'error' = 'info') => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-3), { id, msg, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [st, pend, susp, ing] = await Promise.all([
+        apiRequest<AppStatePayload>('/api/state'),
+        apiRequest<{ items: PendingItem[] }>('/api/pending'),
+        apiRequest<{ items: SuspectItem[] }>('/api/suspect'),
+        apiRequest<{ items: IngestedItem[] }>('/api/ingested'),
+      ]);
+      setState(st);
+      setPendingItems(pend.items || []);
+      setSuspectItems(susp.items || []);
+      setIngestedItems(ing.items || []);
+    } catch (err) {
+      pushToast(`数据加载失败：${(err as Error).message}`, 'error');
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    refreshAll();
+  }, [refreshAll]);
+
+  const subs = state?.subs || [];
+  const activeSubsCount = useMemo(
+    () => subs.filter((s) => s.status === 'active').length,
+    [subs]
+  );
+  const doneSubsCount = useMemo(
+    () => subs.filter((s) => s.status !== 'active').length,
+    [subs]
+  );
+  const transferredCount = useMemo(
+    () => (state?.found || []).filter((f) => f.transferred).length,
+    [state]
+  );
+
+  const selectedSubscription = useMemo(() => {
+    if (!detailTarget) return undefined;
+    return subs.find((s) => s.tmdb_id === detailTarget.tmdb_id);
+  }, [detailTarget, subs]);
+
+  const handleQuickSubscribe = async (item: RankingItem) => {
+    try {
+      await apiRequest('/api/subscriptions', {
+        method: 'POST',
+        body: JSON.stringify({
+          tmdb_id: item.tmdb_id,
+          media_type: item.media_type,
+          title: item.title,
+          year: item.year,
+          poster: item.poster,
+          overview: item.overview,
+          alias: item.original_title || '',
+          genres: item.genres,
+          region: item.region,
+        }),
+      });
+      pushToast(`已加入订阅《${item.title}》并对齐 Emby 媒体库库存`);
+      await refreshAll();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
+  const handlePollSub = async (id: number) => {
+    try {
+      const res = await apiRequest<{ msg: string }>('/api/run', {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+      });
+      pushToast(res.msg);
+      await refreshAll();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
+  const handleTogglePause = async (sub: Subscription) => {
+    const nextStatus = sub.status === 'paused' ? 'active' : 'paused';
+    try {
+      await apiRequest('/api/subscriptions/update', {
+        method: 'POST',
+        body: JSON.stringify({ id: sub.id, status: nextStatus }),
+      });
+      const displayName = sub.official || sub.title || `TMDB #${sub.tmdb_id}`;
+      pushToast(nextStatus === 'paused' ? `已暂停《${displayName}》` : `已恢复《${displayName}》追更`);
+      await refreshAll();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
+  const handleSyncLibrary = async () => {
+    setSyncing(true);
+    try {
+      const res = await apiRequest<{ titles: number; count: number }>('/api/lib/sync', {
+        method: 'POST',
+        body: '{}',
+      });
+      pushToast(`已读取 Emby 媒体库：${res.titles} 部作品（${res.count.toLocaleString()} 个文件）`);
+      await refreshAll();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleRefreshEmby = async () => {
+    try {
+      const res = await apiRequest<{ msg: string }>('/api/emby/refresh', {
+        method: 'POST',
+        body: '{}',
+      });
+      pushToast(res.msg);
+      await refreshAll();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
+  const handleOpenSubById = (subId: number) => {
+    const target = subs.find((s) => s.id === subId);
+    if (target) {
+      setDetailTarget({
+        tmdb_id: target.tmdb_id,
+        media_type: target.media_type,
+        title: target.official || target.title || `TMDB #${target.tmdb_id}`,
+        year: target.year,
+        poster: target.poster,
+        overview: target.overview,
+      });
+    }
+  };
+
+  const navGroups: Array<{
+    label: string;
+    items: Array<{ key: TabKey; label: string; icon: React.ComponentType<{ className?: string }>; count?: number }>;
+  }> = [
+    {
+      label: '发现与追更',
+      items: [
+        { key: 'rank', label: '热门榜单', icon: Flame },
+        { key: 'subs', label: '追更订阅', icon: Tv, count: activeSubsCount },
+        { key: 'done', label: '已完结', icon: Archive, count: doneSubsCount },
+      ],
+    },
+    {
+      label: '审核与流转',
+      items: [
+        { key: 'pending', label: '待确认队列', icon: ClipboardCheck, count: pendingItems.length },
+        { key: 'suspect', label: '疑似误判', icon: AlertTriangle, count: suspectItems.length },
+        { key: 'found', label: '转存记录', icon: History, count: state?.found.length },
+        { key: 'emby', label: 'Emby 媒体库', icon: Database, count: ingestedItems.length },
+      ],
+    },
+    {
+      label: '运维与系统',
+      items: [
+        { key: 'sandbox', label: '匹配与分类沙盒', icon: Sliders },
+        { key: 'logs', label: '运行日志', icon: ScrollText },
+        { key: 'settings', label: '系统设置', icon: Settings },
+        { key: 'audit', label: '代码审查报告', icon: ShieldCheck, count: 6 },
+      ],
+    },
+  ];
+
+  const meta = TAB_META[tab];
+
+  const renderSidebarContent = () => (
+    <div className="flex h-full flex-col">
+      <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+        <button
+          type="button"
+          onClick={() => {
+            setTab('rank');
+            setMobileNavOpen(false);
+          }}
+          className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
+        >
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-900 text-white dark:bg-sky-600">
+            <Film className="h-4 w-4" />
+          </span>
+          <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-50">
+            云影订阅 CloudSub
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(false)}
+          className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 lg:hidden dark:text-slate-400 dark:hover:bg-slate-800"
+          aria-label="关闭侧边栏"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      <nav className="flex-1 space-y-6 overflow-y-auto px-3 py-5" aria-label="主导航">
+        {navGroups.map((group) => (
+          <div key={group.label} className="space-y-1">
+            <div className="px-3 pb-1 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+              {group.label}
+            </div>
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => {
+                    setTab(item.key);
+                    setMobileNavOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-slate-900 text-white dark:bg-slate-800 dark:text-slate-50'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 truncate">
+                    <Icon className="h-4 w-4 shrink-0 opacity-85" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.count !== undefined && item.count > 0 && (
+                    <span
+                      className={`font-mono text-[11px] tabular-nums ${
+                        active ? 'text-white/80' : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </nav>
+
+      <div className="border-t border-slate-200 px-5 py-3.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        <div className="flex items-center justify-between">
+          <span>Emby 库文件</span>
+          <span className="font-mono font-medium tabular-nums text-slate-900 dark:text-slate-200">
+            {(state?.library_count || 0).toLocaleString()}
+          </span>
+        </div>
+        <div className="mt-1 flex items-center justify-between">
+          <span>直连归档</span>
+          <span
+            className={
+              state?.cfg.auto_transfer
+                ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                : 'text-slate-400'
+            }
+          >
+            {state?.cfg.auto_transfer ? '自动分类入库' : '仅记录'}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <aside className="hidden w-64 shrink-0 border-r border-slate-200 bg-white lg:block dark:border-slate-800 dark:bg-slate-900">
+        <div className="sticky top-0 h-screen">{renderSidebarContent()}</div>
+      </aside>
+
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-50 flex bg-slate-950/50 lg:hidden"
+          onClick={() => setMobileNavOpen(false)}
+        >
+          <aside
+            className="h-full w-64 bg-white shadow-2xl dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {renderSidebarContent()}
+          </aside>
+        </div>
+      )}
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-xs sm:px-8 dark:border-slate-800 dark:bg-slate-900/95">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+              aria-label="打开导航菜单"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div className="flex items-center gap-2 truncate text-sm">
+              <span className="hidden text-slate-400 sm:inline dark:text-slate-500">
+                {meta.group}
+              </span>
+              <span className="hidden text-slate-300 sm:inline dark:text-slate-700" aria-hidden="true">
+                /
+              </span>
+              <h1 className="truncate font-semibold text-slate-900 dark:text-slate-50">
+                {meta.title}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDark((d) => !d)}
+              aria-label={dark ? '切换为浅色主题' : '切换为深色主题'}
+              className="rounded-lg border border-slate-200 bg-white p-2 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={handleSyncLibrary}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              {syncing ? '读取中…' : '读取 Emby 库'}
+            </button>
+          </div>
+        </header>
+
+        <main className="mx-auto w-full max-w-7xl flex-1 space-y-6 px-4 py-6 sm:px-8">
+          <div className="space-y-4">
+            <p className="text-sm text-slate-600 dark:text-slate-400">{meta.subtitle}</p>
+
+            <div className="grid grid-cols-2 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white sm:grid-cols-4 sm:divide-x sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => setTab('subs')}
+                className="px-5 py-3.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+              >
+                <div className="text-xs text-slate-500 dark:text-slate-400">追更中订阅</div>
+                <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+                  {activeSubsCount}
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('pending')}
+                className="px-5 py-3.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+              >
+                <div className="text-xs text-slate-500 dark:text-slate-400">待确认候选</div>
+                <div
+                  className={`mt-1 font-mono text-xl font-semibold tabular-nums ${
+                    pendingItems.length > 0
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-slate-900 dark:text-slate-50'
+                  }`}
+                >
+                  {pendingItems.length}
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('emby')}
+                className="px-5 py-3.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+              >
+                <div className="text-xs text-slate-500 dark:text-slate-400">Emby 库文件</div>
+                <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {(state?.library_count || 0).toLocaleString()}
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('found')}
+                className="px-5 py-3.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+              >
+                <div className="text-xs text-slate-500 dark:text-slate-400">自动归档入库</div>
+                <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-sky-600 dark:text-sky-400">
+                  {transferredCount}
+                </div>
+              </button>
+            </div>
+          </div>
+
+          {tab === 'rank' && (
+            <RankingsView
+              subs={subs}
+              onOpenDetail={(item) =>
+                setDetailTarget({
+                  tmdb_id: item.tmdb_id,
+                  media_type: item.media_type,
+                  title: item.title,
+                  year: item.year,
+                  poster: item.poster,
+                  overview: item.overview,
+                })
+              }
+              onQuickSubscribe={handleQuickSubscribe}
+            />
+          )}
+
+          {(tab === 'subs' || tab === 'done') && (
+            <SubscriptionsView
+              mode={tab === 'subs' ? 'active' : 'done'}
+              subs={subs}
+              onSelectSub={(sub) =>
+                setDetailTarget({
+                  tmdb_id: sub.tmdb_id,
+                  media_type: sub.media_type,
+                  title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
+                  year: sub.year,
+                  poster: sub.poster,
+                  overview: sub.overview,
+                })
+              }
+              onPollSub={handlePollSub}
+              onTogglePause={handleTogglePause}
+              onSyncLibrary={handleSyncLibrary}
+              onGoToRankings={() => setTab('rank')}
+            />
+          )}
+
+          {tab === 'pending' && (
+            <PendingView items={pendingItems} onRefresh={refreshAll} onToast={pushToast} />
+          )}
+
+          {tab === 'suspect' && (
+            <SuspectView
+              items={suspectItems}
+              onRefresh={refreshAll}
+              onOpenSubById={handleOpenSubById}
+              onToast={pushToast}
+            />
+          )}
+
+          {tab === 'found' && (
+            <FoundView subs={subs} initialItems={state?.found || []} />
+          )}
+
+          {tab === 'emby' && (
+            <EmbyLibraryView
+              subs={subs}
+              ingestedItems={ingestedItems}
+              onOpenDetail={(media) => setDetailTarget(media)}
+              onSyncLibrary={handleSyncLibrary}
+              onRefreshEmby={handleRefreshEmby}
+            />
+          )}
+
+          {tab === 'sandbox' && (
+            <MatcherSandboxView
+              subs={subs}
+              onToast={pushToast}
+              onRefresh={refreshAll}
+            />
+          )}
+
+          {tab === 'logs' && <LogsView initialLogs={state?.logs || []} />}
+
+          {tab === 'settings' && state?.cfg && (
+            <SettingsView
+              cfg={state.cfg}
+              onRefresh={refreshAll}
+              onToast={pushToast}
+            />
+          )}
+
+          {tab === 'audit' && <AuditView />}
+        </main>
+      </div>
+
+      <MediaDetailModal
+        media={detailTarget}
+        subscription={selectedSubscription}
+        onClose={() => setDetailTarget(null)}
+        onRefresh={refreshAll}
+        onToast={pushToast}
+      />
+
+      <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex max-w-sm flex-col gap-2">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`pointer-events-auto flex items-center gap-2 rounded-lg border px-4 py-3 text-xs font-medium shadow-lg ${
+              t.tone === 'error'
+                ? 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200'
+                : 'border-slate-200 bg-white text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100'
+            }`}
+          >
+            <CheckCircle2
+              className={`h-4 w-4 shrink-0 ${
+                t.tone === 'error'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-emerald-600 dark:text-emerald-400'
+              }`}
+            />
+            <span>{t.msg}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

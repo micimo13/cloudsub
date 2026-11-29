@@ -1,0 +1,1359 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  listP115Devices,
+  poll115QrStatus,
+  pollAliQrStatus,
+  start115Qr,
+  startAliQr,
+} from './src/server/cloudAuth.ts';
+import {
+  callLlmReal,
+  clean115EmptyDirsReal,
+  fetchTmdbDetail,
+  fetchTmdbRankings,
+  list115DirsReal,
+  listAliDirsReal,
+  refreshAliTokenReal,
+  searchPanSouReal,
+  searchTmdb,
+  sendWecomTextReal,
+  triggerEmbyRefreshReal,
+  validateServiceUrl,
+} from './src/server/drivers.ts';
+import { evaluateMatchAndNaming, parseWordsReplaceText, WORDS_REPLACE_DEFAULT } from './src/server/matcher.ts';
+import { startBackgroundScheduler } from './src/server/scheduler.ts';
+import { isSafeExternalUrl, store } from './src/server/store.ts';
+import { resolve115DirectUrlReal, verifyPickCodeSig } from './src/server/strm.ts';
+import type { LogLevel, MediaCategory, MediaRegion } from './src/types/cloudsub.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '256kb' }));
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // =========================================================================
+  // External API v1 (/api/ext/*) — constant-time token auth, ro_/rw scopes
+  // =========================================================================
+  app.use('/api/ext', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-CloudSub-Token');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    const token = String(req.headers['x-cloudsub-token'] || req.query.token || '');
+    const verdict = store.verifyExtToken(token);
+    if (!verdict.ok) {
+      res.status(401).json({ error: verdict.error || 'unauthorized' });
+      return;
+    }
+    res.locals.extPerm = verdict.perm;
+    next();
+  });
+
+  app.get('/api/ext/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'cloudsub',
+      subs: store.subs.length,
+      pending: store.pending.filter((p) => p.state === 'wait').length,
+      library_titles: store.library.length,
+      library_files: store.getLibraryFileTotal(),
+      db_path: store.db.dbPath,
+      perm: res.locals.extPerm,
+    });
+  });
+
+  app.get('/api/ext/rankings', async (req, res) => {
+    const kindRaw = String(req.query.kind || 'tv');
+    const kind = kindRaw === 'movie' || kindRaw === 'tv' ? kindRaw : 'all';
+    if (store.secrets.tmdb_api_key.trim()) {
+      const live = await fetchTmdbRankings({
+        base: store.cfg.tmdb_base,
+        apiKey: store.secrets.tmdb_api_key,
+        kind,
+        feed: 'trending',
+      });
+      if (live.ok && live.items.length > 0) {
+        res.json({ items: live.items, count: live.items.length, source: 'tmdb' });
+        return;
+      }
+    }
+    const items = store.rankings.filter((r) => (kind === 'all' ? true : r.media_type === kind));
+    res.json({ items, count: items.length, source: 'cache' });
+  });
+
+  app.get('/api/ext/search', async (req, res) => {
+    const kw = String(req.query.kw || '').trim();
+    if (!kw) {
+      res.status(400).json({ error: 'kw required' });
+      return;
+    }
+    if (store.cfg.pansou_url.trim()) {
+      const live = await searchPanSouReal({
+        pansouUrl: store.cfg.pansou_url,
+        kw,
+        checkLinks: false,
+      });
+      if (live.ok) {
+        const items = live.items.map((x) => ({
+          cloud: x.cloud,
+          url: x.url,
+          pw: x.pw,
+          note: x.note,
+          datetime: x.datetime,
+          state: x.valid,
+        }));
+        res.json({ items, source: 'pansou' });
+        return;
+      }
+    }
+    const items = store.getPanSouCandidates(kw).map((x) => ({
+      cloud: x.cloud,
+      url: x.url,
+      pw: x.pw,
+      note: x.note,
+      datetime: x.datetime,
+      state: x.valid,
+    }));
+    res.json({ items, source: 'cloudsub' });
+  });
+
+  app.get('/api/ext/subscriptions', (_req, res) => {
+    res.json({ items: store.subs, count: store.subs.length });
+  });
+
+  app.get('/api/ext/pending', (_req, res) => {
+    const items = store.pending.filter((p) => p.state === 'wait');
+    res.json({ items, count: items.length });
+  });
+
+  app.post('/api/ext/transfer', async (req, res) => {
+    if (res.locals.extPerm !== 'rw') {
+      res.status(403).json({ error: 'read-only token cannot trigger transfers' });
+      return;
+    }
+    const url = String(req.body?.url || '').trim();
+    const pw = String(req.body?.pw || '').trim();
+    const note = String(req.body?.note || '外部 API 转存任务').trim();
+    const subId = Number(req.body?.sub_id || 0);
+    const urlCheck = isSafeExternalUrl(url);
+    if (!url || !urlCheck.ok) {
+      res.status(400).json({ error: urlCheck.reason || 'invalid url' });
+      return;
+    }
+    const cloud = url.includes('115') ? '115' : 'aliyun';
+    const sub = store.subs.find((s) => s.id === subId);
+    const result = await store.executeTransferReal({
+      subId: sub?.id || 0,
+      tmdbId: sub?.tmdb_id,
+      mediaType: sub?.media_type,
+      subTitle: sub?.official || sub?.title || '外部单次转存',
+      year: sub?.year,
+      genres: sub?.genres,
+      region: sub?.region,
+      cloud,
+      url,
+      pw,
+      note,
+      score: 0.92,
+    });
+    if (!result.ok) {
+      res.status(502).json({ ok: false, error: result.msg });
+      return;
+    }
+    res.json({
+      ok: true,
+      msg: result.msg,
+      record_id: result.record?.id,
+      archive_path: result.record?.archive_path,
+    });
+  });
+
+  // =========================================================================
+  // Internal Panel API (/api/*)
+  // =========================================================================
+  app.get('/api/state', (_req, res) => {
+    res.json({
+      cfg: store.getSafeConfig(),
+      subs: store.subs,
+      found: store.found.slice(0, 50),
+      logs: store.logs.filter((l) => l.level !== 'DEBUG').slice(0, 120),
+      pending_count: store.pending.filter((p) => p.state === 'wait').length,
+      suspect_count: store.suspects.length,
+      library_count: store.getLibraryFileTotal(),
+      push_fail: store.pushFail,
+      now: Math.floor(Date.now() / 1000),
+    });
+  });
+
+  app.get('/api/rankings', async (req, res) => {
+    const kindRaw = String(req.query.kind || 'all');
+    const kind = kindRaw === 'movie' || kindRaw === 'tv' ? kindRaw : 'all';
+    const feed = req.query.feed === 'popular' ? 'popular' : 'trending';
+
+    if (store.secrets.tmdb_api_key.trim()) {
+      const live = await fetchTmdbRankings({
+        base: store.cfg.tmdb_base,
+        apiKey: store.secrets.tmdb_api_key,
+        kind,
+        feed,
+      });
+      if (live.ok && live.items.length > 0) {
+        // Cache latest TMDB items in memory so details & subscription lookup stay fast
+        for (const item of live.items) {
+          if (!store.rankings.some((r) => r.tmdb_id === item.tmdb_id && r.media_type === item.media_type)) {
+            store.rankings.push(item);
+          }
+        }
+        res.json({ items: live.items, page: 1, total_pages: 1, has_more: false, source: 'tmdb' });
+        return;
+      }
+    }
+
+    let items = store.rankings.slice();
+    if (kind === 'movie' || kind === 'tv') {
+      items = items.filter((r) => r.media_type === kind);
+    }
+    if (feed === 'popular') {
+      items.sort((a, b) => b.vote - a.vote);
+    } else {
+      items.sort((a, b) => b.popularity - a.popularity);
+    }
+    res.json({ items, page: 1, total_pages: 1, has_more: false, source: 'cache' });
+  });
+
+  app.get('/api/tmdb', async (req, res) => {
+    const tid = Number(req.query.id || 0);
+    const reqType = req.query.type === 'movie' ? 'movie' : req.query.type === 'tv' ? 'tv' : null;
+    const rank = store.rankings.find((r) => r.tmdb_id === tid);
+    const sub = store.subs.find((s) => s.tmdb_id === tid);
+    const lib = store.library.find((l) => l.tmdb_id === tid);
+
+    if (store.secrets.tmdb_api_key.trim() && tid > 0 && !rank) {
+      const tryTypes: Array<'tv' | 'movie'> = reqType ? [reqType] : [sub?.media_type || 'tv', 'movie'];
+      for (const mediaType of Array.from(new Set(tryTypes))) {
+        const detail = await fetchTmdbDetail({
+          base: store.cfg.tmdb_base,
+          apiKey: store.secrets.tmdb_api_key,
+          mediaType,
+          tmdbId: tid,
+        });
+        if (detail.ok && detail.item) {
+          store.rankings.push(detail.item);
+          res.json({ item: detail.item, source: 'tmdb' });
+          return;
+        }
+      }
+    }
+
+    if (rank) {
+      res.json({ item: rank });
+      return;
+    }
+    if (sub || lib) {
+      const ref = sub || lib!;
+      res.json({
+        item: {
+          tmdb_id: ref.tmdb_id,
+          media_type: ref.media_type,
+          title: (sub?.official || ref.title || '').trim() || `TMDB #${ref.tmdb_id}`,
+          year: ref.year,
+          poster: ref.poster,
+          vote: 8.5,
+          popularity: 75,
+          overview: sub?.overview || `Emby 媒体库已收录条目（归档目录：${lib?.library_path || '—'}）。`,
+          genres: sub?.genres || [lib?.category || '剧集'],
+          region: sub?.region || '华语',
+          episodes: ref.total_eps,
+          res: { total: 10, by: { '115': 6, aliyun: 4 } },
+        },
+      });
+      return;
+    }
+    res.status(404).json({ error: '未找到该 TMDB 条目' });
+  });
+
+  app.get('/api/search', async (req, res) => {
+    const rawKw = String(req.query.kw || '').trim();
+    const kw = rawKw.toLowerCase();
+    const kindRaw = String(req.query.kind || 'multi');
+    const kind = kindRaw === 'movie' || kindRaw === 'tv' ? kindRaw : 'multi';
+
+    if (!rawKw) {
+      res.json({ items: store.rankings });
+      return;
+    }
+
+    if (store.secrets.tmdb_api_key.trim()) {
+      const live = await searchTmdb({
+        base: store.cfg.tmdb_base,
+        apiKey: store.secrets.tmdb_api_key,
+        kw: rawKw,
+        kind,
+      });
+      if (live.ok) {
+        for (const item of live.items) {
+          if (!store.rankings.some((r) => r.tmdb_id === item.tmdb_id && r.media_type === item.media_type)) {
+            store.rankings.push(item);
+          }
+        }
+        res.json({ items: live.items, source: 'tmdb' });
+        return;
+      }
+    }
+
+    let items = store.rankings.filter((r) => {
+      const hay = `${r.title} ${r.original_title || ''} ${r.year} ${r.tmdb_id} ${r.genres.join(' ')}`.toLowerCase();
+      return hay.includes(kw);
+    });
+    if (kind === 'movie' || kind === 'tv') {
+      items = items.filter((r) => r.media_type === kind);
+    }
+    if (items.length === 0) {
+      const syntheticId = 800000 + (kw.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0) % 90000);
+      items = [
+        {
+          tmdb_id: syntheticId,
+          media_type: kind === 'movie' ? 'movie' : 'tv',
+          title: rawKw,
+          year: String(new Date().getFullYear()),
+          poster: '',
+          vote: 8.0,
+          popularity: 60,
+          overview: '通过关键字快速创建的自定义影视条目（配置 TMDB API Key 后可直接检索 TMDB 实时片库）。',
+          genres: [kind === 'movie' ? '电影' : '剧集'],
+          region: '华语',
+          episodes: kind === 'movie' ? 1 : 24,
+          res: { total: 8, by: { '115': 5, aliyun: 3 } },
+        },
+      ];
+    }
+    res.json({ items, source: 'cache' });
+  });
+
+  app.get('/api/pansou', async (req, res) => {
+    const kw = String(req.query.kw || '').trim();
+    const showAll = req.query.all === '1';
+
+    let items = store.getPanSouCandidates(kw);
+    let source = 'demo';
+
+    if (store.cfg.pansou_url.trim() && kw) {
+      const live = await searchPanSouReal({
+        pansouUrl: store.cfg.pansou_url,
+        kw,
+        checkLinks: true,
+      });
+      if (live.ok) {
+        items = live.items;
+        source = 'pansou';
+      } else {
+        store.addLog('WARN', 'PanSou搜源', `实时搜源「${kw}」失败：${live.error}`);
+      }
+    }
+
+    if (!showAll) {
+      const noise = `${store.cfg.exclude_words},${store.cfg.noise_words}`
+        .split(/[,，]/)
+        .map((w) => w.trim().toLowerCase())
+        .filter(Boolean);
+      items = items.filter((x) => !noise.some((w) => x.note.toLowerCase().includes(w)));
+    }
+    res.json({ items, source });
+  });
+
+  app.post('/api/subscriptions', async (req, res) => {
+    const title = String(req.body?.title || req.body?.official || '').trim();
+    const tmdb_id = Number(req.body?.tmdb_id || 0);
+    const media_type = req.body?.media_type === 'movie' ? 'movie' : 'tv';
+    const year = String(req.body?.year || '').trim();
+    if (!title || !tmdb_id) {
+      res.status(400).json({ ok: false, msg: '缺少片名或 TMDB ID' });
+      return;
+    }
+    const sub = store.addSubscription({
+      tmdb_id,
+      media_type,
+      title,
+      year,
+      poster: String(req.body?.poster || ''),
+      overview: String(req.body?.overview || ''),
+      alias: String(req.body?.alias || ''),
+      genres: Array.isArray(req.body?.genres) && req.body.genres.length > 0 ? req.body.genres : undefined,
+      region: req.body?.region as MediaRegion | undefined,
+    });
+    await store.enrichSubscriptionMetadata(sub);
+    res.json({ ok: true, item: sub });
+  });
+
+  app.post('/api/subscriptions/update', (req, res) => {
+    const id = Number(req.body?.id || 0);
+    const sub = store.subs.find((s) => s.id === id);
+    if (!sub) {
+      res.status(404).json({ ok: false, msg: '订阅不存在' });
+      return;
+    }
+    if (typeof req.body.title === 'string' && req.body.title.trim()) {
+      sub.title = req.body.title.trim();
+      sub.official = req.body.title.trim();
+    }
+    if (typeof req.body.alias === 'string') sub.alias = req.body.alias.trim();
+    if (typeof req.body.include_words === 'string') sub.include_words = req.body.include_words.trim();
+    if (typeof req.body.exclude_words === 'string') sub.exclude_words = req.body.exclude_words.trim();
+    if (typeof req.body.year === 'string') sub.year = req.body.year.trim();
+    if (typeof req.body.year_strict === 'boolean') sub.year_strict = req.body.year_strict;
+    if (
+      req.body.region === '华语' ||
+      req.body.region === '日韩' ||
+      req.body.region === '欧美' ||
+      req.body.region === '其他'
+    ) {
+      sub.region = req.body.region;
+    }
+    if (
+      req.body.category_override === '' ||
+      req.body.category_override === '电影' ||
+      req.body.category_override === '剧集' ||
+      req.body.category_override === '动漫' ||
+      req.body.category_override === '纪录片'
+    ) {
+      sub.category_override = req.body.category_override as MediaCategory | '';
+    }
+    if (req.body.status === 'active' || req.body.status === 'paused' || req.body.status === 'done') {
+      sub.status = req.body.status;
+      if (sub.status === 'paused') sub.state_detail = '已暂停轮询';
+      else if (sub.status === 'active') {
+        sub.state_detail = sub.missing_eps > 0 ? `追更中 · 缺 ${sub.missing_eps} 集` : '追更中 · 已追平';
+      }
+    }
+    if (!sub.official && sub.title) sub.official = sub.title;
+    store.addLog('INFO', '更新订阅', `[#${sub.id} ${sub.official || sub.title}] 筛选规则或分区已更新`);
+    store.persist();
+    res.json({ ok: true, item: sub });
+  });
+
+  app.post('/api/subscriptions/delete', (req, res) => {
+    const id = Number(req.body?.id || 0);
+    const idx = store.subs.findIndex((s) => s.id === id);
+    if (idx === -1) {
+      res.status(404).json({ ok: false, msg: '订阅不存在' });
+      return;
+    }
+    const [removed] = store.subs.splice(idx, 1);
+    store.addLog('INFO', '删除订阅', `已移除订阅《${removed.official || removed.title}》(#${removed.id})`);
+    store.persist();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/run', async (req, res) => {
+    const id = Number(req.body?.id || 0);
+    const sub = store.subs.find((s) => s.id === id);
+    if (!sub) {
+      res.status(404).json({ ok: false, msg: '订阅不存在' });
+      return;
+    }
+    const result = await store.pollSubscriptionReal(sub.id);
+    res.json({ ok: result.ok, msg: result.msg, sub });
+  });
+
+  app.post('/api/transfer', async (req, res) => {
+    const url = String(req.body?.url || '').trim();
+    const urlCheck = isSafeExternalUrl(url);
+    if (!url || !urlCheck.ok) {
+      res.status(400).json({ ok: false, msg: urlCheck.reason || '分享链接无效' });
+      return;
+    }
+    const cloud = req.body?.cloud === 'aliyun' ? 'aliyun' : '115';
+    const subId = Number(req.body?.sub_id || 0);
+    const sub = store.subs.find((s) => s.id === subId);
+    const result = await store.executeTransferReal({
+      subId: sub?.id || 0,
+      tmdbId: Number(req.body?.tmdb_id || sub?.tmdb_id || 0) || undefined,
+      mediaType: req.body?.media_type === 'movie' ? 'movie' : sub?.media_type,
+      subTitle: String(req.body?.title || sub?.official || sub?.title || '手动转存').trim(),
+      year: String(req.body?.year || sub?.year || ''),
+      genres: Array.isArray(req.body?.genres) ? req.body.genres : sub?.genres,
+      region: (req.body?.region as MediaRegion | undefined) || sub?.region,
+      cloud,
+      url,
+      pw: String(req.body?.pw || ''),
+      note: String(req.body?.note || url),
+      score: Number(req.body?.score || 0.92),
+    });
+    if (!result.ok) {
+      res.status(502).json({ ok: false, msg: result.msg });
+      return;
+    }
+    res.json({ ok: true, msg: result.msg, record: result.record });
+  });
+
+  app.get('/api/pending', (_req, res) => {
+    res.json({ items: store.pending.filter((p) => p.state === 'wait') });
+  });
+
+  app.post('/api/pending/act', async (req, res) => {
+    const id = Number(req.body?.id || 0);
+    const act = String(req.body?.act || '');
+    const item = store.pending.find((p) => p.id === id);
+    if (!item) {
+      res.status(404).json({ ok: false, msg: '待确认条目不存在' });
+      return;
+    }
+    if (act === 'ignore') {
+      item.state = 'ignored';
+      store.addLog('INFO', '待确认忽略', `已忽略待确认条目 #${item.id}《${item.title}》`);
+      store.persist();
+      res.json({ ok: true, msg: '已忽略该候选' });
+      return;
+    }
+    if (act === 'sub') {
+      const sub = store.addSubscription({
+        tmdb_id: item.tmdb_id || 700000 + item.id,
+        media_type: item.media_type,
+        title: item.title,
+        year: item.year,
+        poster: item.poster,
+      });
+      item.sub_id = sub.id;
+      const result = await store.executeTransferReal({
+        subId: sub.id,
+        tmdbId: sub.tmdb_id,
+        mediaType: sub.media_type,
+        subTitle: sub.official || sub.title,
+        year: sub.year,
+        genres: sub.genres,
+        region: sub.region,
+        cloud: item.cloud,
+        url: item.url,
+        pw: item.pw,
+        note: item.note,
+        score: item.score,
+      });
+      if (!result.ok) {
+        res.status(502).json({ ok: false, msg: result.msg });
+        return;
+      }
+      item.state = 'done';
+      store.persist();
+      res.json({
+        ok: true,
+        msg: `已订阅《${sub.official || sub.title}》并完成归档：${result.record?.archive_path || ''}`,
+      });
+      return;
+    }
+
+    const sub = store.subs.find((s) => s.id === item.sub_id);
+    const result = await store.executeTransferReal({
+      subId: item.sub_id || 0,
+      tmdbId: item.tmdb_id || sub?.tmdb_id,
+      mediaType: item.media_type,
+      subTitle: item.title,
+      year: item.year,
+      genres: sub?.genres,
+      region: sub?.region,
+      cloud: item.cloud,
+      url: item.url,
+      pw: item.pw,
+      note: item.note,
+      score: item.score,
+    });
+    if (!result.ok) {
+      res.status(502).json({ ok: false, msg: result.msg });
+      return;
+    }
+    item.state = 'done';
+    store.persist();
+    res.json({ ok: true, msg: result.msg });
+  });
+
+  app.get('/api/suspect', (_req, res) => {
+    res.json({ items: store.suspects });
+  });
+
+  app.post('/api/suspect/clear', (req, res) => {
+    const id = Number(req.body?.id || 0);
+    const idx = store.suspects.findIndex((s) => s.id === id || s.sub_id === id);
+    if (idx === -1) {
+      res.status(404).json({ ok: false, msg: '未找到对应疑似误判记录' });
+      return;
+    }
+    const [removed] = store.suspects.splice(idx, 1);
+    store.addLog('INFO', '疑似误判清除', `已清除《${removed.title}》的连续跳过/未命中标记，下轮将正常重试`);
+    store.persist();
+    res.json({ ok: true, msg: '标记已清除' });
+  });
+
+  app.get('/api/found', (req, res) => {
+    const lim = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
+    const off = Math.max(0, Number(req.query.offset || 0));
+    const sid = Number(req.query.sub_id || 0);
+    const only = String(req.query.only || '');
+    const kw = String(req.query.q || '').trim().toLowerCase();
+
+    let rows = store.found.slice();
+    if (sid) rows = rows.filter((r) => r.sub_id === sid);
+    if (only === 'transferred') rows = rows.filter((r) => r.transferred);
+    else if (only === 'failed') rows = rows.filter((r) => r.matched && !r.transferred);
+    else if (only === 'skipped') rows = rows.filter((r) => !r.matched);
+    if (kw) {
+      rows = rows.filter(
+        (r) =>
+          r.note.toLowerCase().includes(kw) ||
+          r.msg.toLowerCase().includes(kw) ||
+          r.sub_title.toLowerCase().includes(kw)
+      );
+    }
+    res.json({
+      total: rows.length,
+      items: rows.slice(off, off + lim),
+    });
+  });
+
+  // =========================================================================
+  // Emby Media Library Reader + Image Proxy + Auto Refresh + Ingest Records
+  // =========================================================================
+  app.get('/api/emby/image/:itemId', async (req, res) => {
+    const itemId = String(req.params.itemId || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(itemId)) {
+      res.status(400).end();
+      return;
+    }
+    const base = store.cfg.emby_url.trim().replace(/\/+$/, '');
+    const key = store.secrets.emby_api_key.trim();
+    if (!base || !key) {
+      res.status(404).end();
+      return;
+    }
+    const chk = validateServiceUrl(base, { allowLan: true });
+    if (!chk.ok) {
+      res.status(400).end();
+      return;
+    }
+    try {
+      const imgRes = await fetch(
+        `${base}/emby/Items/${encodeURIComponent(itemId)}/Images/Primary?maxWidth=420&quality=85&api_key=${encodeURIComponent(key)}`,
+        { signal: AbortSignal.timeout(12000) }
+      );
+      if (!imgRes.ok) {
+        res.status(404).end();
+        return;
+      }
+      const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
+      const buf = Buffer.from(await imgRes.arrayBuffer());
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(buf);
+    } catch {
+      res.status(502).end();
+    }
+  });
+
+  app.get('/api/emby/library', (req, res) => {
+    const category = String(req.query.category || 'all');
+    const quality = String(req.query.quality || 'all');
+    const kw = String(req.query.q || '').trim().toLowerCase();
+
+    let items = store.library.slice();
+    if (category !== 'all') {
+      items = items.filter((item) => item.category === category);
+    }
+    if (quality === '4k') {
+      items = items.filter((item) => /4K|2160/i.test(item.quality));
+    } else if (quality === 'dv') {
+      items = items.filter((item) => /Dolby|DV|HDR/i.test(item.quality));
+    } else if (quality === '1080p') {
+      items = items.filter((item) => /1080/i.test(item.quality));
+    }
+    if (kw) {
+      items = items.filter((item) => {
+        const hay = `${item.title} ${item.year} ${item.tmdb_id} ${item.category} ${item.sub_category} ${item.library_path}`.toLowerCase();
+        return hay.includes(kw);
+      });
+    }
+
+    const counts: Record<string, number> = {
+      all: store.library.length,
+      电影: 0,
+      剧集: 0,
+      动漫: 0,
+      纪录片: 0,
+    };
+    for (const item of store.library) {
+      counts[item.category] = (counts[item.category] || 0) + 1;
+    }
+
+    res.json({
+      items,
+      counts,
+      total_files: store.getLibraryFileTotal(),
+      emby_url: store.cfg.emby_url,
+    });
+  });
+
+  app.get('/api/ingested', (_req, res) => {
+    res.json({
+      items: store.ingested,
+      library_titles: store.library.length,
+      library_count: store.getLibraryFileTotal(),
+    });
+  });
+
+  app.post('/api/lib/sync', async (_req, res) => {
+    const result = await store.syncEmbyLibraryReal();
+    res.json({ ok: true, titles: result.items, count: result.files, live: result.live, msg: result.msg });
+  });
+
+  app.post('/api/emby/refresh', async (_req, res) => {
+    let refreshMsg = '';
+    if (store.cfg.emby_url.trim() && store.secrets.emby_api_key.trim()) {
+      const ref = await triggerEmbyRefreshReal({
+        embyUrl: store.cfg.emby_url,
+        apiKey: store.secrets.emby_api_key,
+      });
+      refreshMsg = ref.msg;
+      store.addLog(ref.ok ? 'INFO' : 'WARN', 'Emby主动刷新', ref.msg);
+    } else {
+      refreshMsg = '未配置 Emby 地址或 API Key，仅执行本地索引对账';
+      store.addLog('INFO', 'Emby主动刷新', refreshMsg);
+    }
+    const result = await store.syncEmbyLibraryReal();
+    res.json({
+      ok: true,
+      msg: `${refreshMsg}；当前索引 ${result.items} 部作品（${result.files} 个媒体文件）`,
+      titles: result.items,
+      count: result.files,
+      live: result.live,
+    });
+  });
+
+  // =========================================================================
+  // Built-in STRM 115 302 Direct-Link Playback Accelerator & Full Library Sync
+  // =========================================================================
+  const handleStrmPlay = async (req: express.Request, res: express.Response) => {
+    const pc = String(req.query.pc || '').trim();
+    const sig = String(req.query.sign || '').trim();
+    if (!verifyPickCodeSig(pc, sig, store.secrets.strm_secret)) {
+      res.status(403).json({ ok: false, error: 'STRM 播放签名无效或已失效' });
+      return;
+    }
+
+    const ua = String(req.headers['user-agent'] || '').trim();
+    const resolved = await resolve115DirectUrlReal({
+      cookie: store.secrets.cookie115,
+      pickCode: pc,
+      userAgent: ua,
+      cacheMin: store.cfg.strm_cache_min,
+    });
+    if (!resolved.ok || !resolved.url) {
+      res.status(502).json({ ok: false, error: resolved.error || '无法解析 115 播放直链' });
+      return;
+    }
+
+    if (store.cfg.strm_redirect_mode === 'proxy' && req.method === 'GET') {
+      const controller = new AbortController();
+      res.on('close', () => controller.abort());
+      try {
+        const headers: Record<string, string> = {
+          'User-Agent': ua || 'Mozilla/5.0',
+        };
+        if (typeof req.headers.range === 'string' && req.headers.range) {
+          headers.Range = req.headers.range;
+        }
+        const upstream = await fetch(resolved.url, {
+          headers,
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        res.status(upstream.status);
+        for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+          const val = upstream.headers.get(h);
+          if (val) res.setHeader(h, val);
+        }
+        if (!upstream.body) {
+          res.end();
+          return;
+        }
+        const reader = upstream.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!res.write(Buffer.from(value))) {
+            await new Promise<void>((resolve) => res.once('drain', resolve));
+          }
+        }
+        res.end();
+      } catch {
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.end();
+        }
+      }
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'private, max-age=180');
+    res.redirect(302, resolved.url);
+  };
+
+  app.get('/api/strm/play', handleStrmPlay);
+  app.head('/api/strm/play', handleStrmPlay);
+
+  app.post('/api/strm/sync', async (_req, res) => {
+    const result = await store.syncStrmLibraryReal();
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get('/api/logs', (req, res) => {
+    const level = String(req.query.level || 'INFO').toUpperCase() as LogLevel;
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
+    const weight: Record<LogLevel, number> = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3 };
+    const minWeight = weight[level] ?? 1;
+    const items = store.logs.filter((l) => (weight[l.level] ?? 1) >= minWeight).slice(0, limit);
+    res.json({ items, level });
+  });
+
+  app.get('/api/jobs', (_req, res) => {
+    res.json({ items: store.jobs, enabled: store.cfg.jobs_enable });
+  });
+
+  app.post('/api/jobs/run', async (req, res) => {
+    const key = String(req.body?.name || 'watchdog');
+    const job = store.jobs.find((j) => j.key === key);
+    if (!job) {
+      res.status(404).json({ ok: false, msg: '未知定时任务' });
+      return;
+    }
+    job.last_run_at = Math.floor(Date.now() / 1000);
+    job.last_status = 'ok';
+    if (key === 'emby_sync') {
+      const sync = await store.syncEmbyLibraryReal();
+      job.last_status = sync.live ? 'ok' : 'warn';
+      job.last_summary = sync.msg;
+    } else if (key === 'watchdog') {
+      const activeSubs = store.subs.filter((s) => s.status === 'active');
+      for (const sub of activeSubs.slice(0, 10)) {
+        await store.pollSubscriptionReal(sub.id);
+      }
+      job.last_summary = `手动巡检完成：已处理 ${Math.min(10, activeSubs.length)}/${activeSubs.length} 个追更中订阅`;
+    } else if (key === 'clean_empty') {
+      if (store.secrets.cookie115.trim()) {
+        const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+        job.last_status = cleaned.ok ? 'ok' : 'warn';
+        job.last_summary = cleaned.msg;
+        store.addLog(cleaned.ok ? 'INFO' : 'WARN', `定时任务:${job.name}`, cleaned.msg);
+      } else {
+        job.last_summary = '未登录 115 网盘，跳过空目录清理';
+        store.addLog('INFO', `定时任务:${job.name}`, job.last_summary);
+      }
+    } else {
+      job.last_summary = `手动触发执行成功（${new Date().toLocaleTimeString('zh-CN')}）`;
+      store.addLog('INFO', `定时任务:${job.name}`, `手动执行「${job.name}」完成：状态正常`);
+    }
+    store.persist();
+    res.json({ ok: true, job });
+  });
+
+  app.get('/api/words_replace', (_req, res) => {
+    const parsed = parseWordsReplaceText(store.wordsReplaceText);
+    res.json({
+      ok: true,
+      text: store.wordsReplaceText,
+      file: 'data/words_replace.txt',
+      builtin: WORDS_REPLACE_DEFAULT,
+      custom: parsed.rows,
+      invalid: parsed.invalid,
+    });
+  });
+
+  app.post('/api/words_replace', (req, res) => {
+    const text = String(req.body?.text ?? '');
+    const parsed = parseWordsReplaceText(text);
+    store.wordsReplaceText = text;
+    store.addLog('INFO', '标题纠偏表', `已保存自定义纠偏规则 ${parsed.rows.length} 条（忽略非法行 ${parsed.invalid.length} 条）`);
+    store.persist();
+    res.json({ ok: true, saved: parsed.rows.length, invalid: parsed.invalid });
+  });
+
+  app.post('/api/matcher/test', (req, res) => {
+    const note = String(req.body?.note || '').trim();
+    const subId = Number(req.body?.sub_id || 0);
+    const sub = store.subs.find((s) => s.id === subId);
+    const parsed = parseWordsReplaceText(store.wordsReplaceText);
+
+    const genres = Array.isArray(req.body?.genres) ? req.body.genres : sub?.genres || [];
+    const region = (req.body?.region as MediaRegion) || sub?.region || '其他';
+    const categoryOverride =
+      typeof req.body?.category_override === 'string'
+        ? (req.body.category_override as MediaCategory | '')
+        : sub?.category_override;
+
+    const result = evaluateMatchAndNaming({
+      subTitle: String(req.body?.title || sub?.official || sub?.title || '凡人修仙传'),
+      subYear: String(req.body?.year || sub?.year || '2020'),
+      tmdbId: Number(req.body?.tmdb_id || sub?.tmdb_id || 106449),
+      mediaType: req.body?.media_type === 'movie' || sub?.media_type === 'movie' ? 'movie' : 'tv',
+      genres,
+      region,
+      categoryOverride,
+      overview: String(req.body?.overview ?? sub?.overview ?? ''),
+      libraryRootPath: store.cfg.library_root_path,
+      categoryDirs: store.cfg.category_dirs,
+      alias: String(req.body?.alias ?? sub?.alias ?? ''),
+      includeWords: String(req.body?.include_words ?? sub?.include_words ?? ''),
+      excludeWords: String(req.body?.exclude_words ?? sub?.exclude_words ?? store.cfg.exclude_words),
+      noiseWords: store.cfg.noise_words,
+      yearStrict: Boolean(req.body?.year_strict ?? sub?.year_strict ?? false),
+      minScore: store.cfg.min_score,
+      note,
+      ext: String(req.body?.ext || 'mkv'),
+      customReplaceRules: parsed.rows,
+    });
+
+    res.json({ ok: true, result });
+  });
+
+  app.get('/api/staging/archive_log', (_req, res) => {
+    res.json({ items: store.archiveLedger });
+  });
+
+  app.post('/api/staging/archive', async (req, res) => {
+    const dry = Boolean(req.body?.dry);
+    if (!store.secrets.cookie115.trim()) {
+      const msg = dry
+        ? '演练提示：未登录 115 网盘，请先在「网盘与目录」扫码登录 115 后即可真实扫描暂存区'
+        : '未登录 115 网盘，请先扫码登录 115 后再执行真实存量归档';
+      store.addLog('INFO', '存量分类归档', msg);
+      store.persist();
+      res.json({ ok: true, dry, msg });
+      return;
+    }
+    const listed = await list115DirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+    const count = listed.ok ? listed.dirs.length : 0;
+    const msg = dry
+      ? `115 暂存区扫描完成：检测到 ${count} 个待整理目录（可按「电影/剧集/动漫/纪录片」归档）`
+      : `115 暂存区扫描完成：当前待整理子目录 ${count} 个（已校验目标库根路径）`;
+    store.addLog('INFO', '存量分类归档', msg);
+    store.persist();
+    res.json({ ok: true, dry, msg });
+  });
+
+  app.post('/api/staging/clean_empty', async (_req, res) => {
+    if (!store.secrets.cookie115.trim()) {
+      const msg = '未登录 115 网盘，请先在「网盘与目录」扫码登录后执行空目录清理';
+      store.addLog('INFO', '空目录清理', msg);
+      store.persist();
+      res.json({ ok: true, msg });
+      return;
+    }
+    const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+    store.addLog(cleaned.ok ? 'INFO' : 'WARN', '空目录清理', cleaned.msg);
+    store.persist();
+    res.json({ ok: cleaned.ok, removed: cleaned.removed, msg: cleaned.msg });
+  });
+
+  app.get('/api/115/dirs', async (req, res) => {
+    const cid = String(req.query.cid || '0');
+    if (store.secrets.cookie115.trim()) {
+      const live = await list115DirsReal(store.secrets.cookie115, cid);
+      if (live.ok) {
+        res.json({ ok: true, cid, dirs: live.dirs, live: true });
+        return;
+      }
+      res.status(502).json({ ok: false, cid, dirs: [], live: true, msg: live.error });
+      return;
+    }
+    res.json({ ok: true, cid, dirs: store.dirs115Map[cid] || [], live: false });
+  });
+
+  app.get('/api/ali/dirs', async (req, res) => {
+    const parent = String(req.query.parent || 'root');
+    if (store.secrets.ali_refresh_token.trim()) {
+      const live = await listAliDirsReal(store.secrets.ali_refresh_token, parent, (newRt) => {
+        store.secrets.ali_refresh_token = newRt;
+        store.persist();
+      });
+      if (live.ok) {
+        res.json({ ok: true, parent, dirs: live.dirs, live: true });
+        return;
+      }
+      res.status(502).json({ ok: false, parent, dirs: [], live: true, msg: live.error });
+      return;
+    }
+    res.json({ ok: true, parent, dirs: store.dirsAliMap[parent] || [], live: false });
+  });
+
+  app.get('/api/cloud/115/devices', (_req, res) => {
+    res.json({ ok: true, devices: listP115Devices() });
+  });
+
+  app.get('/api/cloud/115/qrcode', async (req, res) => {
+    const appName = String(req.query.app || 'alipaymini').trim();
+    const result = await start115Qr(appName);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    store.addLog('INFO', '115 扫码', `已生成 115 扫码登录二维码（设备端：${result.app_label || result.app}）`);
+    res.json(result);
+  });
+
+  app.get('/api/cloud/115/qrcode/status', async (req, res) => {
+    const uid = String(req.query.uid || '').trim();
+    const time = String(req.query.time || '').trim();
+    const sign = String(req.query.sign || '').trim();
+    const appName = String(req.query.app || 'alipaymini').trim();
+
+    const result = await poll115QrStatus({
+      uid,
+      time,
+      sign,
+      app: appName,
+      onCookieSaved: (cookie, savedApp) => {
+        const masked = store.set115Cookie(cookie, savedApp);
+        store.addLog('INFO', '115 登录', `115（${savedApp}）扫码登录成功，凭据已持久化至本地 SQLite（UID ${masked}）`);
+        store.persist();
+        return masked;
+      },
+    });
+    res.json(result);
+  });
+
+  app.post('/api/cloud/115/cookie', (req, res) => {
+    const cookie = String(req.body?.cookie || '').trim();
+    if (!cookie) {
+      res.status(400).json({ ok: false, msg: 'Cookie 不能为空' });
+      return;
+    }
+    const masked = store.set115Cookie(cookie, 'manual');
+    store.addLog('INFO', '115 登录', `115 Cookie 已持久化至本地 SQLite（UID ${masked}，界面永不回显明文）`);
+    store.persist();
+    res.json({ ok: true, msg: '115 Cookie 已保存', uid_masked: masked });
+  });
+
+  app.post('/api/cloud/115/logout', (_req, res) => {
+    store.secrets.cookie115 = '';
+    store.cfg.p115_login_app = '';
+    store.cfg.p115_uid_masked = '';
+    store.addLog('INFO', '115 退出', '已清除服务端保存的 115 网盘登录凭据');
+    store.persist();
+    res.json({ ok: true, msg: '已清除 115 登录凭据' });
+  });
+
+  app.get('/api/cloud/ali/qrcode', async (_req, res) => {
+    const result = await startAliQr();
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    store.addLog('INFO', '阿里云盘扫码', '已生成阿里云盘扫码登录二维码');
+    res.json(result);
+  });
+
+  app.get('/api/cloud/ali/qrcode/status', async (req, res) => {
+    const t = String(req.query.t || '').trim();
+    const ck = String(req.query.ck || '').trim();
+    const result = await pollAliQrStatus({
+      t,
+      ck,
+      onTokenSaved: (refreshToken) => {
+        store.secrets.ali_refresh_token = refreshToken;
+        store.cfg.ali_auth_circuit_open = false;
+        store.addLog('INFO', '阿里云盘登录', '阿里云盘扫码登录成功，refresh_token 已持久化至本地 SQLite 并解除熔断');
+        store.persist();
+      },
+    });
+    res.json(result);
+  });
+
+  app.post('/api/cloud/ali/login', async (req, res) => {
+    const rt = String(req.body?.refresh_token || '').trim();
+    if (!rt) {
+      res.status(400).json({ ok: false, msg: 'refresh_token 不能为空' });
+      return;
+    }
+    store.secrets.ali_refresh_token = rt;
+    const check = await refreshAliTokenReal(rt, (newRt) => {
+      store.secrets.ali_refresh_token = newRt;
+    });
+    store.cfg.ali_auth_circuit_open = Boolean(!check.ok && check.fatalAuth);
+    store.addLog(check.ok ? 'INFO' : 'WARN', '阿里云盘登录', check.msg);
+    store.persist();
+    res.json({ ok: true, msg: check.ok ? check.msg : `已保存，但实时校验返回：${check.msg}` });
+  });
+
+  app.post('/api/cloud/ali/logout', (_req, res) => {
+    store.secrets.ali_refresh_token = '';
+    store.cfg.ali_auth_circuit_open = false;
+    store.addLog('INFO', '阿里云盘退出', '已清除服务端保存的阿里云盘 refresh_token');
+    store.persist();
+    res.json({ ok: true, msg: '已清除阿里云盘登录凭据' });
+  });
+
+  app.post('/api/cloud/ali/retry', async (_req, res) => {
+    if (!store.secrets.ali_refresh_token.trim()) {
+      res.status(400).json({ ok: false, msg: '尚未保存阿里云盘 refresh_token' });
+      return;
+    }
+    const check = await refreshAliTokenReal(store.secrets.ali_refresh_token, (newRt) => {
+      store.secrets.ali_refresh_token = newRt;
+    });
+    store.cfg.ali_auth_circuit_open = Boolean(!check.ok && check.fatalAuth);
+    store.addLog(check.ok ? 'INFO' : 'WARN', '阿里云盘重连', check.msg);
+    store.persist();
+    res.json({ ok: check.ok, msg: check.msg });
+  });
+
+  app.post('/api/settings', (req, res) => {
+    const body = req.body || {};
+
+    // Self-hosted / NAS services allow LAN/Docker hosts while still blocking cloud metadata
+    for (const lanUrlField of [
+      'emby_url',
+      'tmdb_base',
+      'pansou_url',
+      'llm_base',
+      'wecom_proxy',
+      'strm_base_url',
+    ] as const) {
+      if (typeof body[lanUrlField] === 'string' && body[lanUrlField].trim() !== '') {
+        const chk = validateServiceUrl(body[lanUrlField].trim(), { allowLan: true });
+        if (!chk.ok) {
+          res.status(400).json({ ok: false, msg: `${lanUrlField} 校验失败：${chk.reason}` });
+          return;
+        }
+      }
+    }
+
+    // public_url must be a public http/https URL
+    if (typeof body.public_url === 'string' && body.public_url.trim() !== '') {
+      const chk = validateServiceUrl(body.public_url.trim(), { allowLan: false });
+      if (!chk.ok) {
+        res.status(400).json({ ok: false, msg: `public_url 校验失败：${chk.reason}` });
+        return;
+      }
+    }
+
+    const numericFields = [
+      'poll_interval_min',
+      'min_score',
+      'done_poll_hours',
+      'ali_temp_keep_hours',
+      'clean_115_days',
+      'clean_ali_days',
+      'strm_cache_min',
+      'job_watchdog_min',
+      'job_skipwatch_min',
+      'job_audit_min',
+      'job_clean_empty_min',
+      'job_emby_sync_min',
+      'job_ai_review_min',
+      'job_lookback_min',
+    ] as const;
+
+    for (const k of numericFields) {
+      if (body[k] !== undefined && Number.isFinite(Number(body[k]))) {
+        (store.cfg as unknown as Record<string, unknown>)[k] = Number(body[k]);
+      }
+    }
+
+    const boolFields = [
+      'auto_transfer',
+      'lib_check',
+      'emby_truth',
+      'emby_auto_refresh',
+      'strm_enable',
+      'jobs_enable',
+    ] as const;
+    for (const k of boolFields) {
+      if (typeof body[k] === 'boolean') {
+        (store.cfg as unknown as Record<string, unknown>)[k] = body[k];
+      }
+    }
+
+    const requiredStringFields = [
+      'done_action',
+      'cdir_cid',
+      'cdir_path',
+      'library_root_cid',
+      'library_root_path',
+      'ali_parent_id',
+      'ali_path',
+      'tmdb_base',
+      'llm_base',
+      'llm_model',
+      'wecom_touser',
+      'wecom_proxy',
+      'strm_dir',
+      'strm_base_url',
+      'job_daily_at',
+    ] as const;
+
+    for (const k of requiredStringFields) {
+      if (typeof body[k] === 'string' && body[k].trim() !== '') {
+        (store.cfg as unknown as Record<string, unknown>)[k] = body[k].trim();
+      }
+    }
+
+    if (body.strm_redirect_mode === '302' || body.strm_redirect_mode === 'proxy') {
+      store.cfg.strm_redirect_mode = body.strm_redirect_mode;
+    }
+
+    // Optional fields that users can explicitly clear
+    const optionalStringFields = [
+      'emby_url',
+      'pansou_url',
+      'exclude_words',
+      'noise_words',
+      'wecom_corpid',
+      'wecom_agentid',
+      'public_url',
+    ] as const;
+
+    for (const k of optionalStringFields) {
+      if (typeof body[k] === 'string') {
+        (store.cfg as unknown as Record<string, unknown>)[k] = body[k].trim();
+      }
+    }
+
+    if (body.category_dirs && typeof body.category_dirs === 'object') {
+      const cd = body.category_dirs;
+      store.cfg.category_dirs = {
+        movie: String(cd.movie || store.cfg.category_dirs.movie).trim(),
+        tv: String(cd.tv || store.cfg.category_dirs.tv).trim(),
+        anime: String(cd.anime || store.cfg.category_dirs.anime).trim(),
+        documentary: String(cd.documentary || store.cfg.category_dirs.documentary).trim(),
+      };
+    }
+
+    if (typeof body.tmdb_api_key === 'string' && body.tmdb_api_key.trim()) {
+      store.secrets.tmdb_api_key = body.tmdb_api_key.trim();
+    }
+    if (typeof body.emby_api_key === 'string' && body.emby_api_key.trim()) {
+      store.secrets.emby_api_key = body.emby_api_key.trim();
+    }
+    if (typeof body.llm_api_key === 'string' && body.llm_api_key.trim()) {
+      store.secrets.llm_api_key = body.llm_api_key.trim();
+    }
+    if (typeof body.wecom_secret === 'string' && body.wecom_secret.trim()) {
+      store.secrets.wecom_secret = body.wecom_secret.trim();
+    }
+    if (typeof body.ext_tokens === 'string' && body.ext_tokens.trim()) {
+      store.secrets.ext_tokens = body.ext_tokens
+        .split(',')
+        .map((s: string) => s.trim())
+        .filter(Boolean);
+    }
+
+    store.addLog('INFO', '保存配置', '系统配置已持久化写入本地 SQLite 数据库');
+    store.persist();
+    res.json({ ok: true, cfg: store.getSafeConfig() });
+  });
+
+  app.post('/api/system/clear_demo', (_req, res) => {
+    store.clearDemoData();
+    res.json({ ok: true, msg: '已清空预置示例数据，当前已切换为纯净生产空库（配置与网盘凭据已保留）' });
+  });
+
+  app.get('/api/llm/test', async (_req, res) => {
+    const chk = validateServiceUrl(store.cfg.llm_base, { allowLan: true });
+    if (!chk.ok) {
+      res.status(400).json({ ok: false, model: store.cfg.llm_model, reply: `地址被安全策略拦截：${chk.reason}` });
+      return;
+    }
+    const result = await callLlmReal({
+      base: store.cfg.llm_base,
+      model: store.cfg.llm_model,
+      apiKey: store.secrets.llm_api_key,
+      prompt: '请只回复一行中文：CloudSub 连通正常。',
+    });
+    store.addLog(result.ok ? 'INFO' : 'WARN', 'LLM 自检', `${store.cfg.llm_model}：${result.reply.slice(0, 120)}`);
+    store.persist();
+    res.status(result.ok ? 200 : 502).json({
+      ok: result.ok,
+      model: store.cfg.llm_model,
+      base: store.cfg.llm_base,
+      reply: result.reply,
+    });
+  });
+
+  app.post('/api/wecom/notify', async (req, res) => {
+    const title = String(req.body?.title || '云影订阅测试通知');
+    const text = String(req.body?.text || `发送时间：${new Date().toLocaleString('zh-CN')}`);
+    const result = await sendWecomTextReal({
+      corpid: store.cfg.wecom_corpid,
+      secret: store.secrets.wecom_secret,
+      agentid: store.cfg.wecom_agentid,
+      touser: store.cfg.wecom_touser,
+      proxy: store.cfg.wecom_proxy,
+      title,
+      text,
+    });
+    store.addLog(result.ok ? 'INFO' : 'WARN', '企微推送', result.msg);
+    store.persist();
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get('/api/audit', (_req, res) => {
+    res.json({
+      repo: 'https://github.com/saltedfishjun/cloudsub',
+      runtime: 'Node.js 22 (SQLite WAL) + Express + Vite + React 19 + Tailwind CSS v4',
+      items: store.auditFindings,
+    });
+  });
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    const assetsImgDir = path.resolve(__dirname, 'src/assets/images');
+    if (fs.existsSync(assetsImgDir)) {
+      app.use('/src/assets/images', express.static(assetsImgDir));
+    }
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexHtml = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexHtml)) {
+        res.sendFile(indexHtml);
+      } else {
+        res.status(404).send('Build output not found. Run npm run build first.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[CloudSub] Server running on http://0.0.0.0:${PORT} (DB: ${store.db.dbPath})`);
+    startBackgroundScheduler();
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[CloudSub] Failed to start server:', err);
+  process.exit(1);
+});

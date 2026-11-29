@@ -1,0 +1,23 @@
+services:
+  cloudsub:
+    build: .
+    container_name: cloudsub
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=3000
+      - CLOUDSUB_DATA=/data
+      - CLOUDSUB_CLEAN_START=true
+      # Optional: pre-fill via env or configure directly in Web UI Settings
+      # - TMDB_API_KEY=
+      # - TMDB_BASE=https://api.themoviedb.org/3
+      # - PANSOU_URL=http://pansou:8888
+      # - EMBY_URL=http://emby:8096
+      # - EMBY_API_KEY=
+      # STRM output is stored in /data/strm (mount ./data/strm into Emby library)
+      # - CLOUDSUB_STRM_DIR=/data/strm
+      # - CLOUDSUB_STRM_BASE_URL=http://192.168.1.10:3000
