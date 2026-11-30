@@ -4,6 +4,7 @@ export type MediaRegion = '华语' | '欧美' | '日韩' | '其他';
 export type SubStatus = 'active' | 'done' | 'paused';
 export type CloudKind = '115' | 'aliyun';
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
+export type WecomMsgStyle = 'news' | 'mpnews' | 'textcard' | 'text';
 
 export interface PanCounts {
   total: number;
@@ -265,6 +266,7 @@ export interface SafeConfig {
   wecom_agentid: string;
   wecom_touser: string;
   wecom_proxy: string;
+  wecom_style: WecomMsgStyle;
   public_url: string;
   jobs_enable: boolean;
   job_watchdog_min: number;

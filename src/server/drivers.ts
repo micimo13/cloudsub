@@ -19,6 +19,7 @@ import {
   evaluateMatchAndNaming,
   extractReleaseTags,
   inferSmartRegion,
+  normalizeText,
 } from './matcher.ts';
 import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
 
@@ -321,6 +322,155 @@ export async function fetchTmdbDetail(params: {
     return { ok: true, item: mapTmdbItem(raw, params.mediaType) };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
+  }
+}
+
+export interface TmdbCrossFormatConflictResult {
+  hasConflict: boolean;
+  conflictTmdbId?: number;
+  conflictTitle?: string;
+  conflictYear?: string;
+  conflictCategory?: MediaCategory;
+  source: 'tmdb' | 'cache' | 'none';
+}
+
+const CROSS_FORMAT_CONFLICT_TTL_MS = 6 * 60 * 60 * 1000;
+const CROSS_FORMAT_ERROR_TTL_MS = 2 * 60 * 1000;
+const crossFormatConflictCache = new Map<
+  string,
+  { expiresAt: number; result: TmdbCrossFormatConflictResult }
+>();
+
+function normalizeCoreConflictTitle(raw: string): string {
+  const stripped = String(raw || '')
+    .replace(/(?:动画版|动漫版|真人版|电视剧版|剧版|电视剧|动漫|动画)\s*$/i, '')
+    .trim();
+  return normalizeText(stripped || raw);
+}
+
+/**
+ * Checks TMDB /search/tv (with a 6-hour in-memory TTL cache) to detect whether a same-title
+ * cross-format counterpart exists (e.g. 2024 Anime "成何体统" vs 2026 Live-Action TV "成何体统").
+ * When true, CloudSub automatically tightens auto-transfer gates for bare/unlabeled candidates.
+ */
+export async function detectTmdbCrossFormatConflictReal(params: {
+  base: string;
+  apiKey: string;
+  title: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  subCategory: MediaCategory;
+  subYear?: string;
+}): Promise<TmdbCrossFormatConflictResult> {
+  const cleanTitle = String(params.title || '').trim();
+  const apiKey = String(params.apiKey || '').trim();
+  if (
+    !cleanTitle ||
+    !apiKey ||
+    params.mediaType !== 'tv' ||
+    (params.subCategory !== '动漫' && params.subCategory !== '剧集')
+  ) {
+    return { hasConflict: false, source: 'none' };
+  }
+
+  const coreTitle = normalizeCoreConflictTitle(cleanTitle);
+  if (!coreTitle || coreTitle.length < 2) {
+    return { hasConflict: false, source: 'none' };
+  }
+
+  const cacheKey = `${params.tmdbId || 0}|${params.subCategory}|${coreTitle}`;
+  const now = Date.now();
+  const cached = crossFormatConflictCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return { ...cached.result, source: 'cache' };
+  }
+
+  try {
+    const req = buildTmdbRequest(params.base, apiKey, '/search/tv', {
+      query: cleanTitle,
+      include_adult: 'false',
+      page: '1',
+    });
+    const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) {
+      const errResult: TmdbCrossFormatConflictResult = { hasConflict: false, source: 'none' };
+      crossFormatConflictCache.set(cacheKey, { expiresAt: now + CROSS_FORMAT_ERROR_TTL_MS, result: errResult });
+      return errResult;
+    }
+
+    const json = (await res.json()) as {
+      results?: Array<{
+        id?: number;
+        name?: string;
+        original_name?: string;
+        first_air_date?: string;
+        genre_ids?: number[];
+      }>;
+    };
+
+    const matches: Array<{
+      id: number;
+      title: string;
+      year: string;
+      category: MediaCategory;
+    }> = [];
+
+    for (const r of json.results || []) {
+      const otherId = Number(r.id || 0);
+      if (!otherId || (params.tmdbId && otherId === Number(params.tmdbId))) continue;
+
+      const nameCore = normalizeCoreConflictTitle(String(r.name || ''));
+      const origCore = normalizeCoreConflictTitle(String(r.original_name || ''));
+      if (nameCore !== coreTitle && origCore !== coreTitle) continue;
+
+      const genreIds = Array.isArray(r.genre_ids) ? r.genre_ids : [];
+      const otherIsAnime = genreIds.includes(16);
+      const isCounterpart =
+        (params.subCategory === '动漫' && !otherIsAnime) ||
+        (params.subCategory === '剧集' && otherIsAnime);
+      if (!isCounterpart) continue;
+
+      matches.push({
+        id: otherId,
+        title: String(r.name || r.original_name || cleanTitle).trim(),
+        year: String(r.first_air_date || '').slice(0, 4),
+        category: otherIsAnime ? '动漫' : '剧集',
+      });
+    }
+
+    // Prefer a counterpart that has a distinct release year (and most recent if multiple)
+    matches.sort((a, b) => {
+      const aDiff = a.year && a.year !== params.subYear ? 2 : a.year ? 1 : 0;
+      const bDiff = b.year && b.year !== params.subYear ? 2 : b.year ? 1 : 0;
+      if (bDiff !== aDiff) return bDiff - aDiff;
+      return (parseInt(b.year || '0', 10) || 0) - (parseInt(a.year || '0', 10) || 0);
+    });
+
+    const best = matches[0];
+    const result: TmdbCrossFormatConflictResult = best
+      ? {
+          hasConflict: true,
+          conflictTmdbId: best.id,
+          conflictTitle: best.title,
+          conflictYear: best.year || undefined,
+          conflictCategory: best.category,
+          source: 'tmdb',
+        }
+      : { hasConflict: false, source: 'tmdb' };
+
+    if (crossFormatConflictCache.size >= 500) {
+      const firstKey = crossFormatConflictCache.keys().next().value;
+      if (firstKey) crossFormatConflictCache.delete(firstKey);
+    }
+    crossFormatConflictCache.set(cacheKey, {
+      expiresAt: now + CROSS_FORMAT_CONFLICT_TTL_MS,
+      result,
+    });
+    return result;
+  } catch {
+    const errResult: TmdbCrossFormatConflictResult = { hasConflict: false, source: 'none' };
+    crossFormatConflictCache.set(cacheKey, { expiresAt: now + CROSS_FORMAT_ERROR_TTL_MS, result: errResult });
+    return errResult;
   }
 }
 
@@ -1161,6 +1311,8 @@ export async function receiveAndArchive115Real(params: {
   customReplaceRules?: Array<[string, string]>;
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
   upgradeDeleteOld?: boolean;
+  hasCrossFormatCounterpart?: boolean;
+  counterpartYear?: string;
   strmConfig?: {
     enable: boolean;
     dir: string;
@@ -1357,6 +1509,8 @@ export async function receiveAndArchive115Real(params: {
       status: 'active',
       mediaType: params.mediaType,
       category: cls.category,
+      hasCrossFormatCounterpart: params.hasCrossFormatCounterpart,
+      counterpartYear: params.counterpartYear,
     },
     allSubs: (params.allSubs || []).map((s) => ({
       id: s.id,

@@ -1336,6 +1336,8 @@ export async function aliShareRapidTransferTo115Real(params: {
   customReplaceRules?: Array<[string, string]>;
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
   upgradeDeleteOld?: boolean;
+  hasCrossFormatCounterpart?: boolean;
+  counterpartYear?: string;
   strmConfig?: {
     enable: boolean;
     dir: string;
@@ -1347,6 +1349,8 @@ export async function aliShareRapidTransferTo115Real(params: {
   rapidCount: number;
   missedCount: number;
   strmGenerated: number;
+  renamedFiles?: Array<{ oldName: string; newName: string }>;
+  upgradedCleaned?: number;
   excludedCount?: number;
   routedOtherCount?: number;
   discoveredSeries?: DiscoveredSeriesCandidate[];
@@ -1495,6 +1499,8 @@ export async function aliShareRapidTransferTo115Real(params: {
       status: 'active',
       mediaType: params.mediaType,
       category: cls.category,
+      hasCrossFormatCounterpart: params.hasCrossFormatCounterpart,
+      counterpartYear: params.counterpartYear,
     },
     allSubs: (params.allSubs || []).map((s) => ({
       id: s.id,
@@ -1536,10 +1542,12 @@ export async function aliShareRapidTransferTo115Real(params: {
   let rapidCount = 0;
   let missedCount = 0;
   let strmGenerated = 0;
+  let upgradedCleaned = 0;
   let excludedCount = 0;
   let routedOtherCount = 0;
   let consecutiveDlFailures = 0;
   let lastError = '';
+  const renamedFiles: Array<{ oldName: string; newName: string }> = [];
   let aliCleanupResult: { ok: boolean; error?: string } = { ok: true };
 
   try {
@@ -1721,9 +1729,20 @@ export async function aliShareRapidTransferTo115Real(params: {
       if (rapid.ok && rapid.rapidHit) {
         rapidCount += 1;
         consecutiveDlFailures = 0;
-        if (routedSub) routedOtherCount += 1;
+        if (routedSub) {
+          routedOtherCount += 1;
+        } else {
+          renamedFiles.push({ oldName: srcFile.name, newName: evaluated.formatted_file });
+        }
         if (params.upgradeDeleteOld) {
-          await clean115DuplicateEpisodesInFolderReal(params.cookie115, ensured.cid, effMediaType);
+          const cleanRes = await clean115DuplicateEpisodesInFolderReal(
+            params.cookie115,
+            ensured.cid,
+            effMediaType
+          );
+          if (cleanRes.ok && cleanRes.removed > 0) {
+            upgradedCleaned += cleanRes.removed;
+          }
         }
         if (params.strmConfig?.enable && rapid.pickCode) {
           const wr = writeStrmFile({
@@ -1804,6 +1823,8 @@ export async function aliShareRapidTransferTo115Real(params: {
     rapidCount,
     missedCount,
     strmGenerated,
+    renamedFiles,
+    upgradedCleaned,
     excludedCount,
     routedOtherCount,
     discoveredSeries,

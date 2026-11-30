@@ -313,11 +313,15 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
     }
   };
 
-  const handleTestWecom = async () => {
+  const handleTestWecom = async (mode: 'single' | 'all_styles' = 'single') => {
     try {
       const res = await apiRequest<{ msg: string }>('/api/wecom/notify', {
         method: 'POST',
-        body: JSON.stringify({ title: 'CloudSub 连通测试', text: '配置链路正常' }),
+        body: JSON.stringify({
+          mode,
+          style: form.wecom_style || 'news',
+          sample: true,
+        }),
       });
       onToast(res.msg);
     } catch (err) {
@@ -1199,19 +1203,103 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
             </div>
 
             <div className="space-y-4 border-t border-slate-200 pt-6 dark:border-slate-800">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  企业微信自建应用通知
-                </h3>
-                <button
-                  type="button"
-                  onClick={handleTestWecom}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <Send className="h-3.5 w-3.5" />
-                  发送测试推送
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    企业微信自建应用通知
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    已全部针对微信「企业微信插件」兼容优化，自动展示归档分集区间、画质规格与追更进度
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleTestWecom('single')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    测试当前排版
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleTestWecom('all_styles')}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    4 版全发到微信对比
+                  </button>
+                </div>
               </div>
+
+              <div className="space-y-2">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  通知排版风格（点击选择后记得点右上角保存配置，也可直接点测试预览）
+                </span>
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  {(
+                    [
+                      {
+                        id: 'news',
+                        name: '海报大图卡片',
+                        tag: '推荐 · news',
+                        desc: '顶部直接展示 TMDB 海报 + 集数区间、画质与进度，点开直达 Emby/面板',
+                      },
+                      {
+                        id: 'mpnews',
+                        name: '海报 + 详情图文页',
+                        tag: '最全 · mpnews',
+                        desc: '列表看海报摘要，点开看精美详情页（含完整分集重命名对照与洗版记录）',
+                      },
+                      {
+                        id: 'textcard',
+                        name: '极简信息卡片',
+                        tag: '轻量 · textcard',
+                        desc: '无大图占屏，带灰/高亮排版层次与字符进度条，一屏速览多条推送',
+                      },
+                      {
+                        id: 'text',
+                        name: '结构化纯文本',
+                        tag: '通用 · text',
+                        desc: '清爽图标分区 + 集数合并区间 + 进度条，方便在微信直接转发复制',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (form.wecom_style || 'news') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setForm({ ...form, wecom_style: opt.id })}
+                        className={`rounded-xl border p-3 text-left transition ${
+                          active
+                            ? 'border-sky-500 bg-sky-50/70 ring-1 ring-sky-500/30 dark:border-sky-400 dark:bg-sky-950/40'
+                            : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950 dark:hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {opt.name}
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                              active
+                                ? 'bg-sky-600 text-white dark:bg-sky-500'
+                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                            }`}
+                          >
+                            {opt.tag}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                          {opt.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="space-y-1.5">
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">企业 ID (corpid)</span>

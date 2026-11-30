@@ -14,6 +14,7 @@ import {
 import {
   callLlmReal,
   clean115EmptyDirsReal,
+  detectTmdbCrossFormatConflictReal,
   fetchEmbyViewsWithPostersReal,
   fetchTmdbDetail,
   fetchTmdbRankings,
@@ -23,16 +24,25 @@ import {
   resetAliRateLimitState,
   searchPanSouReal,
   searchTmdb,
-  sendWecomTextReal,
   triggerEmbyRefreshReal,
   uploadEmbyLibraryCoverReal,
   validateServiceUrl,
 } from './src/server/drivers.ts';
-import { evaluateMatchAndNaming, parseWordsReplaceText, WORDS_REPLACE_DEFAULT } from './src/server/matcher.ts';
+import {
+  classifyMediaCategory,
+  evaluateMatchAndNaming,
+  parseWordsReplaceText,
+  WORDS_REPLACE_DEFAULT,
+} from './src/server/matcher.ts';
 import { startBackgroundScheduler } from './src/server/scheduler.ts';
 import { isSafeExternalUrl, store } from './src/server/store.ts';
 import { resolve115DirectUrlReal, verifyPickCodeSig } from './src/server/strm.ts';
-import type { LogLevel, MediaCategory, MediaRegion } from './src/types/cloudsub.ts';
+import {
+  buildSampleArchiveNotice,
+  sendWecomRichReal,
+  WECOM_STYLE_LABELS,
+} from './src/server/wecom.ts';
+import type { LogLevel, MediaCategory, MediaRegion, WecomMsgStyle } from './src/types/cloudsub.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1296,35 +1306,72 @@ async function startServer() {
     res.json({ ok: true, saved: parsed.rows.length, invalid: parsed.invalid });
   });
 
-  app.post('/api/matcher/test', (req, res) => {
+  app.post('/api/matcher/test', async (req, res) => {
     const note = String(req.body?.note || '').trim();
     const subId = Number(req.body?.sub_id || 0);
     const sub = store.subs.find((s) => s.id === subId);
     const parsed = parseWordsReplaceText(store.wordsReplaceText);
 
+    const subTitle = String(req.body?.title || sub?.official || sub?.title || '凡人修仙传');
+    const subYear = String(req.body?.year || sub?.year || '2020');
+    const tmdbId = Number(req.body?.tmdb_id || sub?.tmdb_id || 106449);
+    const mediaType: 'movie' | 'tv' =
+      req.body?.media_type === 'movie' || sub?.media_type === 'movie' ? 'movie' : 'tv';
     const genres = Array.isArray(req.body?.genres) ? req.body.genres : sub?.genres || [];
     const region = (req.body?.region as MediaRegion) || sub?.region || '其他';
     const categoryOverride =
       typeof req.body?.category_override === 'string'
         ? (req.body.category_override as MediaCategory | '')
         : sub?.category_override;
+    const overview = String(req.body?.overview ?? sub?.overview ?? '');
+    const alias = String(req.body?.alias ?? sub?.alias ?? '');
 
     const noteSegments = note.split(/[\\/]/).filter(Boolean);
     const fileNameOnly = noteSegments.length > 1 ? noteSegments[noteSegments.length - 1] : undefined;
     const seasonMap = Array.isArray(req.body?.season_map) ? req.body.season_map : sub?.season_map;
 
+    let hasCrossFormatCounterpart =
+      typeof req.body?.has_cross_format_counterpart === 'boolean'
+        ? req.body.has_cross_format_counterpart
+        : undefined;
+    let counterpartYear =
+      typeof req.body?.counterpart_year === 'string' ? req.body.counterpart_year : undefined;
+
+    if (hasCrossFormatCounterpart === undefined) {
+      const cls = classifyMediaCategory({
+        mediaType,
+        genres,
+        region,
+        categoryOverride,
+        title: subTitle,
+        alias,
+        overview,
+      });
+      const conflict = await detectTmdbCrossFormatConflictReal({
+        base: store.cfg.tmdb_base,
+        apiKey: store.secrets.tmdb_api_key,
+        title: subTitle,
+        tmdbId,
+        mediaType,
+        subCategory: cls.category,
+        subYear,
+      });
+      hasCrossFormatCounterpart = conflict.hasConflict;
+      counterpartYear = counterpartYear || conflict.conflictYear;
+    }
+
     const result = evaluateMatchAndNaming({
-      subTitle: String(req.body?.title || sub?.official || sub?.title || '凡人修仙传'),
-      subYear: String(req.body?.year || sub?.year || '2020'),
-      tmdbId: Number(req.body?.tmdb_id || sub?.tmdb_id || 106449),
-      mediaType: req.body?.media_type === 'movie' || sub?.media_type === 'movie' ? 'movie' : 'tv',
+      subTitle,
+      subYear,
+      tmdbId,
+      mediaType,
       genres,
       region,
       categoryOverride,
-      overview: String(req.body?.overview ?? sub?.overview ?? ''),
+      overview,
       libraryRootPath: store.cfg.library_root_path,
       categoryDirs: store.cfg.category_dirs,
-      alias: String(req.body?.alias ?? sub?.alias ?? ''),
+      alias,
       includeWords: String(req.body?.include_words ?? sub?.include_words ?? ''),
       excludeWords: String(req.body?.exclude_words ?? sub?.exclude_words ?? store.cfg.exclude_words),
       noiseWords: store.cfg.noise_words,
@@ -1335,6 +1382,8 @@ async function startServer() {
       seasonMap,
       ext: String(req.body?.ext || 'mkv'),
       customReplaceRules: parsed.rows,
+      hasCrossFormatCounterpart,
+      counterpartYear,
     });
 
     res.json({ ok: true, result });
@@ -1670,6 +1719,14 @@ async function startServer() {
     if (body.strm_redirect_mode === '302' || body.strm_redirect_mode === 'proxy') {
       store.cfg.strm_redirect_mode = body.strm_redirect_mode;
     }
+    if (
+      body.wecom_style === 'news' ||
+      body.wecom_style === 'mpnews' ||
+      body.wecom_style === 'textcard' ||
+      body.wecom_style === 'text'
+    ) {
+      store.cfg.wecom_style = body.wecom_style;
+    }
 
     // Optional fields that users can explicitly clear
     const optionalStringFields = [
@@ -1761,17 +1818,88 @@ async function startServer() {
   });
 
   app.post('/api/wecom/notify', async (req, res) => {
-    const title = String(req.body?.title || '云影订阅测试通知');
-    const text = String(req.body?.text || `发送时间：${new Date().toLocaleString('zh-CN')}`);
-    const result = await sendWecomTextReal({
+    const mode = req.body?.mode === 'all_styles' ? 'all_styles' : 'single';
+    const rawStyle = req.body?.style;
+    const requestedStyle: WecomMsgStyle =
+      rawStyle === 'news' || rawStyle === 'mpnews' || rawStyle === 'textcard' || rawStyle === 'text'
+        ? rawStyle
+        : store.cfg.wecom_style || 'news';
+
+    const realPoster =
+      store.subs.find((s) => s.poster && /^https?:\/\//.test(s.poster))?.poster ||
+      store.rankings.find((r) => r.poster && /^https?:\/\//.test(r.poster))?.poster ||
+      '';
+
+    const baseSendCfg = {
       corpid: store.cfg.wecom_corpid,
       secret: store.secrets.wecom_secret,
       agentid: store.cfg.wecom_agentid,
       touser: store.cfg.wecom_touser,
       proxy: store.cfg.wecom_proxy,
-      title,
-      text,
-    });
+    };
+
+    if (mode === 'all_styles') {
+      const styles: Array<{ key: WecomMsgStyle; short: string }> = [
+        { key: 'news', short: '1/4 海报大图' },
+        { key: 'mpnews', short: '2/4 详情图文' },
+        { key: 'textcard', short: '3/4 极简卡片' },
+        { key: 'text', short: '4/4 结构化文本' },
+      ];
+      const results: Array<{ style: WecomMsgStyle; ok: boolean; actualStyle: WecomMsgStyle; msg: string }> = [];
+      for (let i = 0; i < styles.length; i++) {
+        const s = styles[i];
+        const notice = buildSampleArchiveNotice({
+          embyUrl: store.cfg.emby_url,
+          publicUrl: store.cfg.public_url,
+          styleLabel: s.short,
+          posterUrl: realPoster || undefined,
+        });
+        const r = await sendWecomRichReal({ ...baseSendCfg, style: s.key }, notice);
+        results.push({ style: s.key, ...r });
+        if (!r.ok && i === 0 && /未配置|token|无效/.test(r.msg)) {
+          break;
+        }
+        if (i < styles.length - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+        }
+      }
+      const okCount = results.filter((r) => r.ok).length;
+      const summaryMsg =
+        okCount === styles.length
+          ? '已依次发送全部 4 版微信兼容排版（海报大图 / 详情图文 / 极简卡片 / 结构化文本），请在微信中对比查看'
+          : okCount > 0
+            ? `已发送 ${okCount}/${styles.length} 版预览：${results.filter((r) => !r.ok).map((r) => r.msg).join('；')}`
+            : results[0]?.msg || '发送失败';
+      store.addLog(okCount > 0 ? 'INFO' : 'WARN', '企微推送', summaryMsg);
+      store.persist();
+      res.status(okCount > 0 ? 200 : 400).json({ ok: okCount > 0, results, msg: summaryMsg });
+      return;
+    }
+
+    const useSample = req.body?.sample !== false;
+    const notice = useSample
+      ? buildSampleArchiveNotice({
+          embyUrl: store.cfg.emby_url,
+          publicUrl: store.cfg.public_url,
+          styleLabel: WECOM_STYLE_LABELS[requestedStyle].split(' ')[0],
+          posterUrl: realPoster || undefined,
+        })
+      : {
+          kind: 'test' as const,
+          badge: '通知测试',
+          title: String(req.body?.title || '云影订阅测试通知'),
+          subtitle: String(req.body?.text || `发送时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`),
+          posterUrl: realPoster || undefined,
+          jumpUrl: store.cfg.public_url || store.cfg.emby_url,
+          btnText: '查看面板',
+          fields: [
+            { label: '当前风格', value: WECOM_STYLE_LABELS[requestedStyle], icon: '🎨', highlight: true },
+            { label: '发送时间', value: new Date().toLocaleString('zh-CN', { hour12: false }), icon: '🕒' },
+          ],
+          footer: '云影订阅 CloudSub',
+        };
+
+    const result = await sendWecomRichReal({ ...baseSendCfg, style: requestedStyle }, notice);
     store.addLog(result.ok ? 'INFO' : 'WARN', '企微推送', result.msg);
     store.persist();
     res.status(result.ok ? 200 : 400).json(result);

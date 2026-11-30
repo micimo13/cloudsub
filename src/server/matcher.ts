@@ -679,6 +679,8 @@ export function evaluateMatchAndNaming(params: {
   seasonMap?: TmdbSeasonInfo[];
   ext?: string;
   customReplaceRules?: Array<[string, string]>;
+  hasCrossFormatCounterpart?: boolean;
+  counterpartYear?: string;
 }): MatcherResult {
   const {
     subTitle,
@@ -702,6 +704,8 @@ export function evaluateMatchAndNaming(params: {
     seasonMap,
     ext = 'mkv',
     customReplaceRules = [],
+    hasCrossFormatCounterpart = false,
+    counterpartYear = '',
   } = params;
 
   const cleanedNote = applyWordsReplace(note, customReplaceRules);
@@ -761,7 +765,7 @@ export function evaluateMatchAndNaming(params: {
   const matchedInc = incList.find((w) => lowerNote.includes(w));
   const missingInc = incList.length > 0 && !matchedInc ? incList.join(' / ') : undefined;
 
-  const yearMatch = note.match(/\b(19\d{2}|20\d{2})\b/);
+  const yearMatch = note.match(/(?:^|[^\d])(19[5-9]\d|20[0-3]\d)(?![\dxXpPkKmMgG])/);
   const noteYear = yearMatch ? yearMatch[1] : '';
   const subYearNum = parseInt(subYear || '', 10);
   const noteYearNum = parseInt(noteYear || '', 10);
@@ -808,6 +812,33 @@ export function evaluateMatchAndNaming(params: {
   // e.g., 成何体统 (2024 动漫) vs 成何体统 (2026 真人剧), 凡人修仙传 (2020 动漫) vs (2025 真人剧)
   let yearMismatch = Boolean(yearStrict && subYear && noteYear && noteYear !== subYear);
   let yearAdaptationNote = '';
+
+  // TMDB confirmed same-title cross-format counterpart exact-year guard
+  const cleanCounterpartYear = String(counterpartYear || '').trim();
+  if (
+    !yearMismatch &&
+    !formatConflict &&
+    hasCrossFormatCounterpart &&
+    cleanCounterpartYear &&
+    noteYear &&
+    noteYear === cleanCounterpartYear &&
+    cleanCounterpartYear !== subYear
+  ) {
+    if (isAnimeSub && !noteHasAnime) {
+      if (!noteHasMultiSeason) {
+        yearMismatch = true;
+        yearAdaptationNote = `检测到 TMDB 同名真人剧首播年份 ${cleanCounterpartYear} 且候选无动漫标识，已拦截防止混入`;
+      } else {
+        formatSuspicious =
+          formatSuspicious ||
+          `候选年份 ${noteYear} 与 TMDB 同名真人剧首播年份一致且无动漫标识，已转入待确认队列`;
+      }
+    } else if (isLiveActionTvSub && !noteHasLiveAction) {
+      yearMismatch = true;
+      yearAdaptationNote = `检测到 TMDB 同名动漫首播年份 ${cleanCounterpartYear} 且候选无真人剧标识，已拦截防止混入`;
+    }
+  }
+
   if (!yearMismatch && !formatConflict && hasBothYears && yearDiff !== 0) {
     if (isAnimeSub && !noteHasAnime && !noteHasMultiSeason) {
       if (yearDiff < 0 || yearDiff >= 2) {
@@ -840,6 +871,30 @@ export function evaluateMatchAndNaming(params: {
             formatSuspicious ||
             `候选标注全 ${packEps} 集（超出动漫订阅 ${totalExpectedEps} 集）且无动漫标识，疑似同名真人剧`;
         }
+      }
+    }
+  }
+
+  // TMDB confirmed same-title cross-format auto-tightening gate:
+  // Bare/unlabeled resources (e.g. "成何体统 4K 高码率 全32集") must never auto-transfer when
+  // TMDB confirms both an anime and a live-action TV series exist under the exact same title.
+  if (hasCrossFormatCounterpart && !formatConflict && !yearMismatch && !formatSuspicious) {
+    const hasExactSubYearProof = Boolean(subYear && noteYear === subYear && subYear !== cleanCounterpartYear);
+    if (isAnimeSub) {
+      const hasExplicitContinuation = /(?:第\s*[2-9二三四五六七八九十]\s*[季部]|S0?[2-9]|S1\d|Season\s*[2-9]|年番)/i.test(
+        note
+      );
+      const hasPositiveAnimeProof =
+        noteHasAnime || hasTmdbExact || hasExactSubYearProof || hasExplicitContinuation;
+      if (!hasPositiveAnimeProof) {
+        formatSuspicious =
+          '检测到 TMDB 存在同名真人剧冲突，当前候选缺少动漫标识（动漫/国漫/番剧）及首播年份，已自动降级进待确认队列防混入';
+      }
+    } else if (isLiveActionTvSub) {
+      const hasPositiveLiveProof = noteHasLiveAction || hasTmdbExact || hasExactSubYearProof;
+      if (!hasPositiveLiveProof) {
+        formatSuspicious =
+          '检测到 TMDB 存在同名动漫冲突，当前候选缺少真人剧标识及首播年份，已自动降级进待确认队列防混入';
       }
     }
   }
@@ -1226,6 +1281,8 @@ export interface ShareOwnershipSubRef {
   status: SubStatus;
   mediaType: MediaType;
   category?: MediaCategory;
+  hasCrossFormatCounterpart?: boolean;
+  counterpartYear?: string;
 }
 
 export type ShareVideoDecision =
@@ -1264,20 +1321,31 @@ function hasShareEntryFormatOrYearConflict(
   const hasLiveAction = LIVE_ACTION_RESOURCE_HINT_RE.test(text);
   const hasAnime = ANIME_TEXT_HINT_RE.test(text);
   const hasMultiSeason = MULTI_SEASON_HINT_RE.test(text);
+  const ym = text.match(/(?:^|[^\d])(19[5-9]\d|20[0-3]\d)(?![\dxXpPkKmMgG])/);
+  const entYearStr = ym ? ym[1] : '';
+
+  if (sub.hasCrossFormatCounterpart && sub.counterpartYear && sub.counterpartYear !== sub.year) {
+    const cleanCpYear = sub.counterpartYear.trim();
+    const hasCounterpartYear = cleanCpYear
+      ? new RegExp(`(?<!\\d)${cleanCpYear.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\d)`).test(text)
+      : false;
+    if (hasCounterpartYear) {
+      if (sub.category === '动漫' && !hasAnime) return true;
+      if (sub.category === '剧集' && !hasLiveAction) return true;
+    }
+  }
 
   if (sub.category === '动漫') {
     if (hasLiveAction && !hasAnime) return true;
-    const ym = text.match(/\b(19\d{2}|20\d{2})\b/);
     const subY = parseInt(sub.year || '', 10);
-    const entY = ym ? parseInt(ym[1], 10) : NaN;
+    const entY = entYearStr ? parseInt(entYearStr, 10) : NaN;
     if (Number.isFinite(subY) && Number.isFinite(entY) && !hasAnime && !hasMultiSeason) {
       if (entY < subY || entY - subY >= 2) return true;
     }
   } else if (sub.category === '剧集' || sub.category === '电影') {
     if (hasAnime && !hasLiveAction) return true;
-    const ym = text.match(/\b(19\d{2}|20\d{2})\b/);
     const subY = parseInt(sub.year || '', 10);
-    const entY = ym ? parseInt(ym[1], 10) : NaN;
+    const entY = entYearStr ? parseInt(entYearStr, 10) : NaN;
     if (Number.isFinite(subY) && Number.isFinite(entY) && !hasMultiSeason) {
       if (Math.abs(entY - subY) >= 2) return true;
     }

@@ -22,6 +22,7 @@ import type {
   SafeConfig,
   Subscription,
   SuspectItem,
+  WecomMsgStyle,
 } from '../types/cloudsub.ts';
 import { CloudSubDatabase } from './db.ts';
 import {
@@ -30,6 +31,7 @@ import {
   checkEmbyConnectionReal,
   checkin115Real,
   clean115ExpiredStagingReal,
+  detectTmdbCrossFormatConflictReal,
   fetchEmbyLibraryReal,
   fetchTmdbDetail,
   get115RateLimitState,
@@ -40,7 +42,6 @@ import {
   refreshAliTokenReal,
   searchPanSouReal,
   searchTmdb,
-  sendWecomTextReal,
   set115AlertHook,
   setAliAlertHook,
   triggerEmbyRefreshReal,
@@ -56,6 +57,7 @@ import {
 } from './matcher.ts';
 import { aliShareRapidTransferTo115Real, cleanAliTempDirReal } from './rapid115.ts';
 import { countStrmFiles, sync115LibraryToStrmReal } from './strm.ts';
+import { sendWecomRichReal, summarizeArchivedEpisodes, type WecomRichNotice } from './wecom.ts';
 
 interface InternalSecrets {
   tmdb_api_key: string;
@@ -107,6 +109,7 @@ export interface InternalConfig {
   wecom_agentid: string;
   wecom_touser: string;
   wecom_proxy: string;
+  wecom_style: WecomMsgStyle;
   public_url: string;
   jobs_enable: boolean;
   job_watchdog_min: number;
@@ -294,6 +297,12 @@ export class CloudSubStore {
       wecom_agentid: process.env.WECOM_AGENTID || '',
       wecom_touser: process.env.WECOM_TOUSER || '@all',
       wecom_proxy: process.env.WECOM_PROXY || 'https://qyapi.weixin.qq.com',
+      wecom_style:
+        process.env.WECOM_STYLE === 'mpnews' ||
+        process.env.WECOM_STYLE === 'textcard' ||
+        process.env.WECOM_STYLE === 'text'
+          ? process.env.WECOM_STYLE
+          : 'news',
       public_url: process.env.APP_URL || '',
       jobs_enable: true,
       job_watchdog_min: 30,
@@ -1382,14 +1391,18 @@ export class CloudSubStore {
       if (nowMs - lastSent < 6 * 3600 * 1000) return;
       alertCooldown.set(kind, nowMs);
       if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
-        void sendWecomTextReal({
-          corpid: this.cfg.wecom_corpid,
-          secret: this.secrets.wecom_secret,
-          agentid: this.cfg.wecom_agentid,
-          touser: this.cfg.wecom_touser,
-          proxy: this.cfg.wecom_proxy,
-          title: kind === 'cookie_expired' ? '【告警】115 Cookie 已过期' : '【告警】115 触发风控限流退避',
-          text: `${detail}\n建议检查 115 登录状态或适当放宽轮询频率。`,
+        void this.sendWecomNotice({
+          kind: 'alert',
+          badge: '115 告警',
+          title: kind === 'cookie_expired' ? '115 Cookie 已过期' : '115 触发风控限流退避',
+          subtitle: detail,
+          jumpUrl: this.cfg.public_url,
+          btnText: '去处理',
+          fields: [
+            { label: '告警类型', value: kind === 'cookie_expired' ? '凭据失效' : '风控限流保护', icon: '🚨', highlight: true },
+            { label: '建议操作', value: '请检查 115 扫码登录状态，或适当放宽轮询频率', icon: '🛠️' },
+          ],
+          footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · CloudSub`,
         });
       }
       this.persist();
@@ -1403,18 +1416,39 @@ export class CloudSubStore {
       if (nowMs - lastSent < 6 * 3600 * 1000) return;
       alertCooldown.set(key, nowMs);
       if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
-        void sendWecomTextReal({
-          corpid: this.cfg.wecom_corpid,
-          secret: this.secrets.wecom_secret,
-          agentid: this.cfg.wecom_agentid,
-          touser: this.cfg.wecom_touser,
-          proxy: this.cfg.wecom_proxy,
-          title: kind === 'auth_expired' ? '【告警】阿里云盘凭据已失效' : '【告警】阿里云盘触发风控限流退避',
-          text: `${detail}\n建议检查阿里云盘登录状态或适当降低秒传频率。`,
+        void this.sendWecomNotice({
+          kind: 'alert',
+          badge: '阿里告警',
+          title: kind === 'auth_expired' ? '阿里云盘凭据已失效' : '阿里云盘触发风控限流退避',
+          subtitle: detail,
+          jumpUrl: this.cfg.public_url,
+          btnText: '去处理',
+          fields: [
+            { label: '告警类型', value: kind === 'auth_expired' ? '认证熔断' : '风控限流保护', icon: '🚨', highlight: true },
+            { label: '建议操作', value: '请前往面板「网盘与分类路径」重新扫码登录或放宽频率', icon: '🛠️' },
+          ],
+          footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · CloudSub`,
         });
       }
       this.persist();
     });
+  }
+
+  async sendWecomNotice(
+    notice: WecomRichNotice,
+    styleOverride?: WecomMsgStyle
+  ): Promise<{ ok: boolean; actualStyle: WecomMsgStyle; msg: string }> {
+    return sendWecomRichReal(
+      {
+        corpid: this.cfg.wecom_corpid,
+        secret: this.secrets.wecom_secret,
+        agentid: this.cfg.wecom_agentid,
+        touser: this.cfg.wecom_touser,
+        proxy: this.cfg.wecom_proxy,
+        style: styleOverride || this.cfg.wecom_style || 'news',
+      },
+      notice
+    );
   }
 
   private syncSequenceCounters(): void {
@@ -1926,14 +1960,29 @@ export class CloudSubStore {
       );
 
       if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
-        await sendWecomTextReal({
-          corpid: this.cfg.wecom_corpid,
-          secret: this.secrets.wecom_secret,
-          agentid: this.cfg.wecom_agentid,
-          touser: this.cfg.wecom_touser,
-          proxy: this.cfg.wecom_proxy,
-          title: `发现同系列作品：是否添加订阅《${resolvedTitle}》？`,
-          text: `${cand.relationReason}\n${cand.fromStaging ? '文件已安全保留在 115 暂存区，请前往面板「待确认」一键添加订阅并归档，或选择忽略。' : '请前往面板「待确认」决定是否添加订阅。'}`,
+        await this.sendWecomNotice({
+          kind: 'companion',
+          badge: '发现同系列',
+          title: `${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}`,
+          subtitle: `是否添加到订阅并自动归档？（来自《${cand.sourceSubTitle}》资源包）`,
+          posterUrl: resolvedPoster,
+          jumpUrl:
+            this.cfg.public_url ||
+            (resolvedTmdbId ? `https://www.themoviedb.org/${resolvedMediaType}/${resolvedTmdbId}` : ''),
+          btnText: '去确认',
+          fields: [
+            { label: '原目录名', value: cand.rawFolderName, icon: '📁', highlight: true },
+            { label: '视频数量', value: `${cand.fileCount} 个视频`, icon: '🎬' },
+            {
+              label: '当前状态',
+              value: cand.fromStaging
+                ? '已安全保留在 115 暂存区，前往「待确认」可一键订阅归档'
+                : '已加入「待确认」队列，可一键决定是否订阅',
+              icon: '⏳',
+            },
+          ],
+          overview: cand.relationReason,
+          footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · CloudSub`,
         });
       }
     }
@@ -1954,6 +2003,8 @@ export class CloudSubStore {
     pw: string;
     note: string;
     score?: number;
+    archivedEpisodeCount?: number;
+    archivedEpisodeLabel?: string;
   }): FoundRecord {
     const t = nowSec();
     const sub = this.subs.find((s) => s.id === params.subId);
@@ -2014,11 +2065,15 @@ export class CloudSubStore {
     };
     this.found.unshift(rec);
 
+    const deltaEps = Math.max(1, params.archivedEpisodeCount || 1);
+
     // Update subscription episode coverage & apply TMDB ongoing / done_action policy
     if (sub) {
-      if (sub.missing_eps > 0) {
-        sub.have_eps = Math.min(sub.total_eps, sub.have_eps + 1);
+      if (sub.total_eps > 0) {
+        sub.have_eps = Math.min(sub.total_eps, sub.have_eps + deltaEps);
         sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
+      } else {
+        sub.have_eps += deltaEps;
       }
       if (evalRes.is_special) sub.special_eps += 1;
       sub.skip_rounds = 0;
@@ -2064,10 +2119,12 @@ export class CloudSubStore {
     ].join('/');
 
     if (existingLib) {
-      existingLib.have_eps = sub ? sub.have_eps : Math.min(existingLib.total_eps, existingLib.have_eps + 1);
+      existingLib.have_eps = sub
+        ? sub.have_eps
+        : Math.min(existingLib.total_eps || existingLib.have_eps + deltaEps, existingLib.have_eps + deltaEps);
       if (evalRes.is_special) existingLib.special_eps += 1;
-      existingLib.file_count += 1;
-      existingLib.size_gb = Math.round((existingLib.size_gb + 4.2) * 10) / 10;
+      existingLib.file_count += deltaEps;
+      existingLib.size_gb = Math.round((existingLib.size_gb + 4.2 * deltaEps) * 10) / 10;
       existingLib.quality = qualityLabel;
       existingLib.updated_at = t;
     } else {
@@ -2083,11 +2140,11 @@ export class CloudSubStore {
         poster: sub?.poster || rank?.poster || '',
         library_path: libFolder,
         quality: qualityLabel,
-        have_eps: 1,
+        have_eps: Math.min(totalEps, deltaEps),
         total_eps: totalEps,
         special_eps: evalRes.is_special ? 1 : 0,
-        file_count: 1,
-        size_gb: mediaType === 'movie' ? 28.4 : 4.6,
+        file_count: deltaEps,
+        size_gb: mediaType === 'movie' ? 28.4 : Math.round(4.6 * deltaEps * 10) / 10,
         emby_item_id: `emby_${88200 + this.library.length}`,
         updated_at: t,
       });
@@ -2095,9 +2152,10 @@ export class CloudSubStore {
 
     // Append Ingest Record
     const epLabel =
-      mediaType === 'movie' && !evalRes.is_special
+      params.archivedEpisodeLabel ||
+      (mediaType === 'movie' && !evalRes.is_special
         ? '正片'
-        : `S${String(evalRes.season).padStart(2, '0')}E${(evalRes.episode || String(sub?.have_eps || 1)).padStart(2, '0')}`;
+        : `S${String(evalRes.season).padStart(2, '0')}E${(evalRes.episode || String(sub?.have_eps || 1)).padStart(2, '0')}`);
 
     this.ingested.unshift({
       id: ++this.nextIngestId,
@@ -2159,6 +2217,24 @@ export class CloudSubStore {
     const tmdbId = params.tmdbId || sub?.tmdb_id || 0;
 
     const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+    const transferCls = classifyMediaCategory({
+      mediaType,
+      genres,
+      region,
+      categoryOverride: sub?.category_override,
+      title: params.subTitle,
+      alias: sub?.alias,
+      overview: sub?.overview || rank?.overview,
+    });
+    const crossConflict = await detectTmdbCrossFormatConflictReal({
+      base: this.cfg.tmdb_base,
+      apiKey: this.secrets.tmdb_api_key,
+      title: params.subTitle,
+      tmdbId,
+      mediaType,
+      subCategory: transferCls.category,
+      subYear: year,
+    });
 
     const isPermanentShareFailure = (errMsg: string): boolean =>
       /(链接已过期|分享已取消|涉嫌违规|访问码错误|链接已失效|你已经转存过该文件|share_link is cancelled|share_link is forbidden|share_link is not found|ShareLink\.(Cancelled|Expired|Forbidden)|115 秒传库暂未收录|未发现可秒传的视频文件|已被违规屏蔽)/i.test(
@@ -2185,6 +2261,13 @@ export class CloudSubStore {
       });
     };
 
+    // Track real transfer outputs for accurate episode counts & rich WeCom notifications
+    let transferredFiles: Array<{ oldName: string; newName: string }> = [];
+    let strmGenerated = 0;
+    let upgradedCleaned = 0;
+    let routedOtherCount = 0;
+    let excludedCount = 0;
+
     // If real 115 cookie is present, execute real 115 API transfer/rename/archive + STRM!
     if (this.secrets.cookie115.trim()) {
       if (params.cloud === '115') {
@@ -2209,6 +2292,8 @@ export class CloudSubStore {
           customReplaceRules: customRules,
           categoryDirs: this.cfg.category_dirs,
           upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+          hasCrossFormatCounterpart: crossConflict.hasConflict,
+          counterpartYear: crossConflict.conflictYear,
           strmConfig: {
             enable: this.cfg.strm_enable,
             dir: this.cfg.strm_dir,
@@ -2230,6 +2315,11 @@ export class CloudSubStore {
           this.persist();
           return { ok: false, msg: realRes.msg };
         }
+        transferredFiles = realRes.renamedFiles || [];
+        strmGenerated = realRes.strmGenerated || 0;
+        upgradedCleaned = realRes.upgradedCleaned || 0;
+        routedOtherCount = realRes.routedOtherCount || 0;
+        excludedCount = realRes.excludedCount || 0;
         this.addLog('INFO', '115真实转存', `[${params.subTitle}] ${realRes.msg}`);
         if (realRes.discoveredSeries && realRes.discoveredSeries.length > 0) {
           await this.handleDiscoveredCompanionSeries(realRes.discoveredSeries);
@@ -2278,6 +2368,8 @@ export class CloudSubStore {
           customReplaceRules: customRules,
           categoryDirs: this.cfg.category_dirs,
           upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+          hasCrossFormatCounterpart: crossConflict.hasConflict,
+          counterpartYear: crossConflict.conflictYear,
           strmConfig: {
             enable: this.cfg.strm_enable,
             dir: this.cfg.strm_dir,
@@ -2293,6 +2385,11 @@ export class CloudSubStore {
           this.persist();
           return { ok: false, msg: rapid.msg };
         }
+        transferredFiles = rapid.renamedFiles || [];
+        strmGenerated = rapid.strmGenerated || 0;
+        upgradedCleaned = rapid.upgradedCleaned || 0;
+        routedOtherCount = rapid.routedOtherCount || 0;
+        excludedCount = rapid.excludedCount || 0;
         this.addLog('INFO', '阿里→115秒传', `[${params.subTitle}] ${rapid.msg}`);
         if (rapid.discoveredSeries && rapid.discoveredSeries.length > 0) {
           await this.handleDiscoveredCompanionSeries(rapid.discoveredSeries);
@@ -2300,10 +2397,39 @@ export class CloudSubStore {
       }
     }
 
+    const previewEval = evaluateMatchAndNaming({
+      subTitle: params.subTitle,
+      subYear: year,
+      tmdbId,
+      mediaType,
+      genres,
+      region,
+      categoryOverride: sub?.category_override,
+      alias: sub?.alias,
+      overview: sub?.overview || rank?.overview,
+      libraryRootPath: this.cfg.library_root_path,
+      categoryDirs: this.cfg.category_dirs,
+      note: transferredFiles[0]?.newName || params.note,
+      seasonMap: sub?.season_map,
+      customReplaceRules: customRules,
+    });
+    const epSummary = summarizeArchivedEpisodes({
+      mediaType,
+      renamedFiles: transferredFiles,
+      fallbackNote: params.note,
+      fallbackSeason: previewEval.season,
+      fallbackEpisode: previewEval.episode,
+    });
+
     // Record transfer, archive ledger, library update, and ingest record
-    const rec = this.recordTransfer(params);
+    const rec = this.recordTransfer({
+      ...params,
+      archivedEpisodeCount: epSummary.count,
+      archivedEpisodeLabel: epSummary.shortLabel,
+    });
 
     // Trigger real Emby library refresh if Emby is configured
+    let embyStatusText = this.cfg.emby_auto_refresh ? '等待 Emby 配置' : '未开启自动刷新';
     if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
       const ref = await triggerEmbyRefreshReal({
         embyUrl: this.cfg.emby_url,
@@ -2311,19 +2437,51 @@ export class CloudSubStore {
       });
       if (!ref.skipped) {
         this.addLog(ref.ok ? 'INFO' : 'WARN', 'Emby自动刷新', `[${params.subTitle}] ${ref.msg}`);
+        embyStatusText = ref.ok ? 'Emby 已触发自动刷新' : `刷新异常（${ref.msg}）`;
+      } else {
+        embyStatusText = 'Emby 刚刚已刷新（防抖跳过）';
       }
     }
 
-    // Send real WeCom notification if configured
+    // Send rich WeChat-compatible WeCom notification if configured
     if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
-      await sendWecomTextReal({
-        corpid: this.cfg.wecom_corpid,
-        secret: this.secrets.wecom_secret,
-        agentid: this.cfg.wecom_agentid,
-        touser: this.cfg.wecom_touser,
-        proxy: this.cfg.wecom_proxy,
-        title: `云影订阅已归档《${params.subTitle}》`,
-        text: `归档路径：${rec.archive_path || ''}\n来源：${params.cloud === '115' ? '115' : '阿里云盘'}`,
+      const qualityText = previewEval.tag_string
+        ? previewEval.tag_string.split('.').slice(0, 4).join(' · ')
+        : '标准高清';
+      const sourceParts = [params.cloud === '115' ? '115 原链' : '阿里→115 秒传'];
+      if (strmGenerated > 0) sourceParts.push(`STRM +${strmGenerated}`);
+      if (upgradedCleaned > 0) sourceParts.push(`洗版清理 ${upgradedCleaned} 个旧版`);
+      if (routedOtherCount > 0) sourceParts.push(`分流其他订阅 ${routedOtherCount} 个`);
+      if (excludedCount > 0) sourceParts.push(`过滤异类 ${excludedCount} 个`);
+
+      const latestLib = this.library.find((l) => l.tmdb_id === tmdbId);
+      const haveEps = sub?.have_eps ?? latestLib?.have_eps ?? epSummary.count;
+      const totalEps = sub?.total_eps ?? latestLib?.total_eps ?? 0;
+      const jumpUrl =
+        this.cfg.emby_url ||
+        this.cfg.public_url ||
+        (tmdbId ? `https://www.themoviedb.org/${mediaType}/${tmdbId}` : '');
+
+      await this.sendWecomNotice({
+        kind: 'archive',
+        badge: upgradedCleaned > 0 ? '洗版升级' : '已入库',
+        title: `${params.subTitle}${year ? ` (${year})` : ''}`,
+        subtitle: `本次归档：${epSummary.summary}`,
+        posterUrl: sub?.poster || rank?.poster || latestLib?.poster || '',
+        jumpUrl,
+        btnText: this.cfg.emby_url ? '打开Emby' : '查看详情',
+        fields: [
+          { label: '画质规格', value: qualityText, icon: '🎞️', highlight: true },
+          { label: '归档分类', value: `${transferCls.category} / ${transferCls.subCategory}`, icon: '📁' },
+          { label: '来源通道', value: sourceParts.join(' · '), icon: '☁️' },
+          { label: '媒体库', value: embyStatusText, icon: '🔄' },
+          { label: '归档路径', value: rec.archive_path || '', icon: '📂' },
+        ],
+        progress:
+          mediaType === 'tv' ? { have: haveEps, total: totalEps, label: '追更进度' } : undefined,
+        detailItems: epSummary.items,
+        overview: sub?.overview || rank?.overview || '',
+        footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · 云影订阅 CloudSub`,
       });
     }
 
@@ -2506,6 +2664,23 @@ export class CloudSubStore {
       overview: sub.overview,
     });
 
+    const crossConflict = await detectTmdbCrossFormatConflictReal({
+      base: this.cfg.tmdb_base,
+      apiKey: this.secrets.tmdb_api_key,
+      title: displayTitle,
+      tmdbId: sub.tmdb_id,
+      mediaType: sub.media_type,
+      subCategory: subCls.category,
+      subYear: sub.year,
+    });
+    if (crossConflict.hasConflict) {
+      this.addLog(
+        'INFO',
+        '跨类型冲突防护',
+        `[#${sub.id} ${displayTitle}] 检测到 TMDB 同名${crossConflict.conflictCategory || '异类'}条目「${crossConflict.conflictTitle || displayTitle}${crossConflict.conflictYear ? ` (${crossConflict.conflictYear})` : ''}」(TMDB:${crossConflict.conflictTmdbId})，已自动启用跨类型严格防混入闸口`
+      );
+    }
+
     // For anime subscriptions, also query "${displayTitle} 动漫" when general results may be flooded by a same-name live-action TV drama
     if (subCls.category === '动漫' && !/动漫|动画|国漫|番剧/.test(displayTitle)) {
       const animePs = await searchPanSouReal({
@@ -2516,6 +2691,21 @@ export class CloudSubStore {
       if (animePs.ok && animePs.items.length > 0) {
         const existingUrlSet = new Set(mergedItems.map((m) => m.url));
         for (const item of animePs.items) {
+          if (!existingUrlSet.has(item.url)) {
+            existingUrlSet.add(item.url);
+            mergedItems.push(item);
+          }
+        }
+      }
+    } else if (subCls.category === '剧集' && crossConflict.hasConflict && !/电视剧|真人/.test(displayTitle)) {
+      const dramaPs = await searchPanSouReal({
+        pansouUrl: this.cfg.pansou_url,
+        kw: `${displayTitle} 电视剧`,
+        checkLinks: true,
+      });
+      if (dramaPs.ok && dramaPs.items.length > 0) {
+        const existingUrlSet = new Set(mergedItems.map((m) => m.url));
+        for (const item of dramaPs.items) {
           if (!existingUrlSet.has(item.url)) {
             existingUrlSet.add(item.url);
             mergedItems.push(item);
@@ -2576,6 +2766,8 @@ export class CloudSubStore {
         customReplaceRules: customRules,
         libraryRootPath: this.cfg.library_root_path,
         categoryDirs: this.cfg.category_dirs,
+        hasCrossFormatCounterpart: crossConflict.hasConflict,
+        counterpartYear: crossConflict.conflictYear,
       });
 
       const decision = evaluateCandidatePriorityAndDedup({
@@ -3085,14 +3277,20 @@ export class CloudSubStore {
       this.cfg.wecom_corpid &&
       this.secrets.wecom_secret
     ) {
-      await sendWecomTextReal({
-        corpid: this.cfg.wecom_corpid,
-        secret: this.secrets.wecom_secret,
-        agentid: this.cfg.wecom_agentid,
-        touser: this.cfg.wecom_touser,
-        proxy: this.cfg.wecom_proxy,
-        title: '115 每日签到成功',
-        text: `${res.msg}（日期：${today}）`,
+      await this.sendWecomNotice({
+        kind: 'checkin',
+        badge: '115 签到',
+        title: `115 每日签到成功 (${today})`,
+        subtitle: res.msg,
+        jumpUrl: this.cfg.public_url,
+        btnText: '看面板',
+        fields: [
+          { label: '签到结果', value: res.msg, icon: '✅', highlight: true },
+          ...(res.continuousDays
+            ? [{ label: '连续签到', value: `已连续 ${res.continuousDays} 天`, icon: '🔥' }]
+            : []),
+        ],
+        footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · CloudSub`,
       });
     }
 
@@ -3347,14 +3545,31 @@ export class CloudSubStore {
     let pushed = false;
     let pushNote = '（未配置企微，仅写入本地日志）';
     if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
-      const sendRes = await sendWecomTextReal({
-        corpid: this.cfg.wecom_corpid,
-        secret: this.secrets.wecom_secret,
-        agentid: this.cfg.wecom_agentid,
-        touser: this.cfg.wecom_touser,
-        proxy: this.cfg.wecom_proxy,
-        title: `云影订阅 CloudSub 每日简报 (${today})`,
-        text: report,
+      const sendRes = await this.sendWecomNotice({
+        kind: 'daily',
+        badge: '每日简报',
+        title: `云影订阅运营日报 (${today})`,
+        subtitle: `近 24h 自动归档 ${Math.max(archived24h, transferred24h)} 次 · 待确认 ${waitPending} 条`,
+        jumpUrl: this.cfg.public_url || this.cfg.emby_url,
+        btnText: '进面板',
+        fields: [
+          { label: '订阅状态', value: `追更中 ${activeCount} · 已完结 ${doneCount} · 待确认 ${waitPending}`, icon: '📌', highlight: true },
+          { label: '媒体片库', value: `Emby ${this.library.length} 部（${this.getLibraryFileTotal()} 文件）· STRM ${strmCount} 个`, icon: '🎬' },
+          {
+            label: '115 签到',
+            value:
+              this.cfg.checkin_115_last_date === today
+                ? `今日已签（${this.cfg.checkin_115_last_msg || '成功'}）`
+                : this.cfg.checkin_115_last_msg || '今日未签',
+            icon: '🎁',
+          },
+          {
+            label: '健康状态',
+            value: `24h 告警 ${warnErr24h} 条${rlNotes.length > 0 ? ` · ${rlNotes.join(' · ')}` : ' · 一切正常'}`,
+            icon: warnErr24h > 0 || rlNotes.length > 0 ? '⚠️' : '✅',
+          },
+        ],
+        footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · 云影订阅 CloudSub`,
       });
       pushed = sendRes.ok;
       pushNote = sendRes.ok ? '（已推送至企业微信）' : `（企微推送失败：${sendRes.msg}）`;
@@ -3513,6 +3728,14 @@ export class CloudSubStore {
       }
       if (incomingCfg.strm_redirect_mode === '302' || incomingCfg.strm_redirect_mode === 'proxy') {
         this.cfg.strm_redirect_mode = incomingCfg.strm_redirect_mode;
+      }
+      if (
+        incomingCfg.wecom_style === 'news' ||
+        incomingCfg.wecom_style === 'mpnews' ||
+        incomingCfg.wecom_style === 'textcard' ||
+        incomingCfg.wecom_style === 'text'
+      ) {
+        this.cfg.wecom_style = incomingCfg.wecom_style;
       }
       if (
         incomingCfg.category_dirs &&
