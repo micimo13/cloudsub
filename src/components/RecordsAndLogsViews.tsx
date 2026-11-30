@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, RefreshCw, Search, Sparkles } from 'lucide-react';
+import { ExternalLink, Palette, RefreshCw, Search, Sparkles } from 'lucide-react';
 import { apiRequest, formatDateTime, formatRelative, formatTime, isSafeHttpHref } from '../lib/api';
 import type {
   FoundRecord,
@@ -11,6 +11,7 @@ import type {
   MediaType,
   Subscription,
 } from '../types/cloudsub';
+import { EmbyCoverStudioView } from './EmbyCoverStudioView';
 import { PosterArtwork } from './PosterArtwork';
 
 interface FoundViewProps {
@@ -216,6 +217,7 @@ interface EmbyLibraryViewProps {
   }) => void;
   onSyncLibrary: () => Promise<void>;
   onRefreshEmby: () => Promise<void>;
+  onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
 export function EmbyLibraryView({
@@ -224,8 +226,9 @@ export function EmbyLibraryView({
   onOpenDetail,
   onSyncLibrary,
   onRefreshEmby,
+  onToast,
 }: EmbyLibraryViewProps) {
-  const [subTab, setSubTab] = useState<'library' | 'ingested'>('library');
+  const [subTab, setSubTab] = useState<'library' | 'ingested' | 'covers'>('library');
   const [category, setCategory] = useState<'all' | MediaCategory>('all');
   const [quality, setQuality] = useState<'all' | '4k' | 'dv' | '1080p'>('all');
   const [kw, setKw] = useState('');
@@ -324,6 +327,18 @@ export function EmbyLibraryView({
             >
               入库记录 ({ingestedItems.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('covers')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                subTab === 'covers'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <Palette className="h-3.5 w-3.5" />
+              封面工坊
+            </button>
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400">
             <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
@@ -361,7 +376,8 @@ export function EmbyLibraryView({
         </div>
       </div>
 
-      {/* Category Filter + Search Bar */}
+      {/* Category Filter + Search Bar (hidden in Cover Studio mode) */}
+      {subTab !== 'covers' && (
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
@@ -425,9 +441,12 @@ export function EmbyLibraryView({
           )}
         </form>
       </div>
+      )}
 
-      {/* Tab 1: Emby Media Library Browser */}
-      {subTab === 'library' ? (
+      {/* Tab 3: Modular Emby Cover Studio */}
+      {subTab === 'covers' ? (
+        <EmbyCoverStudioView onToast={onToast} />
+      ) : subTab === 'library' ? (
         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
           <table className="w-full min-w-[820px] border-collapse text-left text-sm">
             <thead>

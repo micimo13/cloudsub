@@ -392,6 +392,72 @@ export interface DiagnosticCheckItem {
   latencyMs?: number;
 }
 
+export type EmbyCoverLayout =
+  | 'slant_wall'
+  | 'fan_deck'
+  | 'split_mosaic'
+  | 'filmstrip'
+  | 'backdrop_cinema'
+  | 'minimal_typo';
+
+export type EmbyCoverBackground =
+  | 'auto_blur'
+  | 'mesh_gradient'
+  | 'dark_obsidian'
+  | 'frosted_light'
+  | 'duotone_cinema';
+
+export type EmbyCoverTitlePos = 'left' | 'bottom_left' | 'center' | 'top_left';
+
+export type EmbyCoverTitleStyle = 'clean' | 'accent_bar' | 'glass_card' | 'editorial_rule';
+
+export type EmbyCoverFont = 'sans' | 'serif' | 'heavy' | 'mono';
+
+export type EmbyCoverTexture = 'none' | 'grain' | 'grid' | 'glow';
+
+export type EmbyCoverPosterSort = 'random' | 'latest' | 'rating';
+
+export interface EmbyCoverRecipe {
+  layout: EmbyCoverLayout;
+  background: EmbyCoverBackground;
+  titlePosition: EmbyCoverTitlePos;
+  titleStyle: EmbyCoverTitleStyle;
+  fontFamily: EmbyCoverFont;
+  texture: EmbyCoverTexture;
+  title: string;
+  subtitle: string;
+  badgeText: string;
+  showCountBadge: boolean;
+  accentColor: string;
+  secondaryColor: string;
+  posterRadius: number;
+  posterTilt: number;
+  posterShadow: number;
+  posterScale: number;
+  scrimOpacity: number;
+  blurStrength: number;
+  posterSort: EmbyCoverPosterSort;
+  selectedPosterIds: string[];
+}
+
+export interface EmbyCoverPosterCandidate {
+  id: string;
+  title: string;
+  year: string;
+  posterUrl: string;
+  backdropUrl?: string;
+}
+
+export interface EmbyLibraryViewInfo {
+  id: string;
+  name: string;
+  collectionType: string;
+  itemCount: number;
+  currentCoverUrl: string;
+  posters: EmbyCoverPosterCandidate[];
+  isDemo?: boolean;
+}
+
 export interface AppStatePayload {
   cfg: SafeConfig;
   subs: Subscription[];

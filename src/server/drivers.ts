@@ -2922,6 +2922,213 @@ export async function triggerEmbyRefreshReal(params: {
   }
 }
 
+export async function fetchEmbyViewsWithPostersReal(params: {
+  embyUrl: string;
+  apiKey: string;
+  sortBy?: 'random' | 'latest' | 'rating';
+}): Promise<{
+  ok: boolean;
+  views: Array<{
+    id: string;
+    name: string;
+    collectionType: string;
+    itemCount: number;
+    currentCoverUrl: string;
+    posters: Array<{
+      id: string;
+      title: string;
+      year: string;
+      posterUrl: string;
+      backdropUrl?: string;
+    }>;
+  }>;
+  error?: string;
+}> {
+  const base = (params.embyUrl || '').trim().replace(/\/+$/, '');
+  const key = (params.apiKey || '').trim();
+  if (!base || !key) {
+    return { ok: false, views: [], error: '未配置 Emby 地址或 API Key' };
+  }
+  const chk = validateServiceUrl(base, { allowLan: true });
+  if (!chk.ok) return { ok: false, views: [], error: `Emby 地址无效：${chk.reason}` };
+
+  try {
+    const uid = await getEmbyAdminUid(base, key);
+    if (!uid) {
+      return { ok: false, views: [], error: '无法获取 Emby 管理员用户（请核对 Emby 地址与 API Key）' };
+    }
+
+    const viewsRes = await fetch(
+      `${base}/emby/Users/${encodeURIComponent(uid)}/Views?api_key=${encodeURIComponent(key)}`,
+      {
+        headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+    if (!viewsRes.ok) {
+      return { ok: false, views: [], error: `Emby Views API HTTP ${viewsRes.status}` };
+    }
+    const viewsJson = (await viewsRes.json().catch(() => null)) as {
+      Items?: Array<{
+        Id?: string;
+        Name?: string;
+        CollectionType?: string;
+        ImageTags?: { Primary?: string };
+      }>;
+    } | null;
+
+    const rawViews = (viewsJson?.Items || []).filter((v) => {
+      const ct = String(v.CollectionType || '').toLowerCase();
+      return Boolean(v.Id && v.Name) && ct !== 'livetv' && ct !== 'playlists' && ct !== 'boxsets';
+    });
+
+    const sortParam =
+      params.sortBy === 'latest'
+        ? 'DateCreated'
+        : params.sortBy === 'rating'
+          ? 'CommunityRating'
+          : 'Random';
+
+    const out: Array<{
+      id: string;
+      name: string;
+      collectionType: string;
+      itemCount: number;
+      currentCoverUrl: string;
+      posters: Array<{
+        id: string;
+        title: string;
+        year: string;
+        posterUrl: string;
+        backdropUrl?: string;
+      }>;
+    }> = [];
+
+    for (const view of rawViews.slice(0, 16)) {
+      const libId = String(view.Id || '');
+      const libName = String(view.Name || '').trim();
+      const collectionType = String(view.CollectionType || 'mixed').trim();
+      const currentCoverUrl = view.ImageTags?.Primary
+        ? `/api/emby/image/${encodeURIComponent(libId)}?type=Primary&maxWidth=720&tag=${encodeURIComponent(view.ImageTags.Primary)}`
+        : '';
+
+      const qs = new URLSearchParams({
+        api_key: key,
+        ParentId: libId,
+        Recursive: 'true',
+        IncludeItemTypes: 'Movie,Series',
+        SortBy: sortParam,
+        SortOrder: 'Descending',
+        Limit: '14',
+        Fields: 'ProductionYear',
+        ImageTypes: 'Primary',
+      });
+      const itemsRes = await fetch(
+        `${base}/emby/Users/${encodeURIComponent(uid)}/Items?${qs.toString()}`,
+        {
+          headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
+          signal: AbortSignal.timeout(15000),
+        }
+      ).catch(() => null);
+
+      const itemsJson = itemsRes?.ok
+        ? ((await itemsRes.json().catch(() => null)) as {
+            TotalRecordCount?: number;
+            Items?: Array<{
+              Id?: string;
+              Name?: string;
+              ProductionYear?: number;
+              ImageTags?: { Primary?: string };
+              BackdropImageTags?: string[];
+            }>;
+          } | null)
+        : null;
+
+      const posters = (itemsJson?.Items || [])
+        .filter((it) => Boolean(it.Id && it.ImageTags?.Primary))
+        .slice(0, 12)
+        .map((it) => {
+          const itemId = String(it.Id || '');
+          const hasBackdrop = Array.isArray(it.BackdropImageTags) && it.BackdropImageTags.length > 0;
+          return {
+            id: itemId,
+            title: String(it.Name || '').trim() || '未命名影片',
+            year: it.ProductionYear ? String(it.ProductionYear) : '',
+            posterUrl: `/api/emby/image/${encodeURIComponent(itemId)}?type=Primary&maxWidth=520`,
+            backdropUrl: hasBackdrop
+              ? `/api/emby/image/${encodeURIComponent(itemId)}?type=Backdrop&maxWidth=1280`
+              : undefined,
+          };
+        });
+
+      out.push({
+        id: libId,
+        name: libName,
+        collectionType,
+        itemCount: Number(itemsJson?.TotalRecordCount ?? posters.length),
+        currentCoverUrl,
+        posters,
+      });
+    }
+
+    return { ok: true, views: out };
+  } catch (err) {
+    return { ok: false, views: [], error: (err as Error).message };
+  }
+}
+
+export async function uploadEmbyLibraryCoverReal(params: {
+  embyUrl: string;
+  apiKey: string;
+  libraryId: string;
+  imageBase64: string;
+  mimeType?: string;
+}): Promise<{ ok: boolean; msg: string }> {
+  const base = (params.embyUrl || '').trim().replace(/\/+$/, '');
+  const key = (params.apiKey || '').trim();
+  const libId = (params.libraryId || '').trim();
+  if (!base || !key) {
+    return { ok: false, msg: '未配置 Emby 地址或 API Key，无法上传封面' };
+  }
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(libId)) {
+    return { ok: false, msg: '无效的 Emby 媒体库 ID' };
+  }
+  const chk = validateServiceUrl(base, { allowLan: true });
+  if (!chk.ok) return { ok: false, msg: `Emby 地址无效：${chk.reason}` };
+
+  const cleanMime = params.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+  const pureBase64 = params.imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').replace(/\s+/g, '');
+  if (!pureBase64 || !/^[A-Za-z0-9+/=]+$/.test(pureBase64)) {
+    return { ok: false, msg: '封面图像 Base64 数据格式无效' };
+  }
+  if (pureBase64.length > 10 * 1024 * 1024) {
+    return { ok: false, msg: '封面图像过大（上限 7.5MB）' };
+  }
+
+  try {
+    // Emby / Jellyfin image upload endpoint expects raw Base64 text with Content-Type: image/png or image/jpeg
+    const res = await fetch(
+      `${base}/emby/Items/${encodeURIComponent(libId)}/Images/Primary?api_key=${encodeURIComponent(key)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': cleanMime,
+          'User-Agent': UA_WEB,
+        },
+        body: pureBase64,
+        signal: AbortSignal.timeout(25000),
+      }
+    );
+    if (res.ok || res.status === 204) {
+      return { ok: true, msg: '封面已成功上传至 Emby 媒体库并即时生效' };
+    }
+    const errText = (await res.text().catch(() => '')).slice(0, 160);
+    return { ok: false, msg: `Emby 封面上传失败 (HTTP ${res.status}${errText ? `: ${errText}` : ''})` };
+  } catch (err) {
+    return { ok: false, msg: (err as Error).message };
+  }
+}
+
 // ============================================================================
 // 6. OpenAI-Compatible LLM Driver
 // ============================================================================

@@ -90,7 +90,7 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
   emby: {
     group: '审核与流转',
     title: 'Emby 媒体库',
-    subtitle: '直接读取并浏览 Emby 现有媒体库（电影/剧集/动漫/纪录片），同步追踪每次归档后的入库记录。',
+    subtitle: '读取并浏览 Emby 现有媒体库，追踪归档入库记录，并在封面工坊中自由拼装与一键推送 1080p 媒体库封面。',
   },
   sandbox: {
     group: '运维与系统',
@@ -730,6 +730,7 @@ export default function App() {
               onOpenDetail={(media) => setDetailTarget(media)}
               onSyncLibrary={handleSyncLibrary}
               onRefreshEmby={handleRefreshEmby}
+              onToast={pushToast}
             />
           )}
 
