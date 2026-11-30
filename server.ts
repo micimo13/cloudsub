@@ -893,7 +893,7 @@ async function startServer() {
     const result = await store.syncEmbyLibraryReal();
     res.json({
       ok: true,
-      msg: `${refreshMsg}；当前索引 ${result.items} 部作品（${result.files} 个媒体文件）`,
+      msg: `${refreshMsg}；${result.msg}`,
       titles: result.items,
       count: result.files,
       live: result.live,

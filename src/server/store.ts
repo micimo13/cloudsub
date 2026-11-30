@@ -1742,13 +1742,27 @@ export class CloudSubStore {
   /**
    * Applies completion & `done_action` policy when a subscription reaches `missing_eps === 0`.
    */
-  applyCompletionPolicy(sub: Subscription): { removed: boolean } {
+  applyCompletionPolicy(sub: Subscription): { removed: boolean; reopened?: boolean } {
     if (sub.missing_eps > 0) {
+      let reopened = false;
+      const wasAutoStoppedOnComplete =
+        sub.status === 'paused' &&
+        sub.state === 'complete' &&
+        (sub.state_detail || '').includes('已完结');
+      if (sub.status === 'done' || wasAutoStoppedOnComplete) {
+        sub.status = 'active';
+        reopened = true;
+      }
       if (sub.status === 'active') {
         sub.state = 'tracking';
-        sub.state_detail = `追更中 · 缺 ${sub.missing_eps} 集`;
+        sub.state_detail =
+          sub.media_type === 'movie'
+            ? '追更中 · 待入库'
+            : `追更中 · 缺 ${sub.missing_eps} 集`;
+      } else {
+        sub.state = 'tracking';
       }
-      return { removed: false };
+      return { removed: false, reopened };
     }
 
     if (this.isOngoingSeries(sub)) {
@@ -2338,20 +2352,30 @@ export class CloudSubStore {
         this.library = real.items;
         const t = nowSec();
         const subsSnapshot = this.subs.slice();
+        let reopenedCount = 0;
         for (const sub of subsSnapshot) {
           const lib =
             this.library.find((l) => l.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
             this.library.find((l) => l.title.toLowerCase() === (sub.official || sub.title).toLowerCase());
+          const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
           if (lib) {
             sub.have_eps = lib.have_eps;
-            sub.missing_eps = Math.max(0, sub.total_eps - lib.have_eps);
+            sub.missing_eps = Math.max(0, effTotal - lib.have_eps);
             sub.special_eps = lib.special_eps;
-            this.applyCompletionPolicy(sub);
             lib.updated_at = t;
+          } else {
+            // Item is absent from Emby (cleared or deleted) -> reset library progress so completed subs reopen
+            sub.have_eps = 0;
+            sub.special_eps = 0;
+            sub.missing_eps = effTotal > 0 ? effTotal : 1;
           }
+          const pol = this.applyCompletionPolicy(sub);
+          if (pol.reopened) reopenedCount += 1;
         }
         const files = this.getLibraryFileTotal();
-        const msg = `已实时读取 Emby 媒体库：${this.library.length} 部影视（${files} 个文件），订阅缺集对账完成`;
+        const reopenNote =
+          reopenedCount > 0 ? `，已将 ${reopenedCount} 个库内缺失的已完成订阅恢复为追更中` : '';
+        const msg = `已实时读取 Emby 媒体库：${this.library.length} 部影视（${files} 个文件），订阅缺集对账完成${reopenNote}`;
         this.addLog('INFO', 'Emby库读取', msg);
         this.persist();
         return { items: this.library.length, files, live: true, msg };
@@ -2891,20 +2915,33 @@ export class CloudSubStore {
 
   syncEmbyLibrary(): { items: number; files: number } {
     const t = nowSec();
-    for (const sub of this.subs) {
-      const lib = this.library.find((l) => l.tmdb_id === sub.tmdb_id);
+    const subsSnapshot = this.subs.slice();
+    let reopenedCount = 0;
+    for (const sub of subsSnapshot) {
+      const lib =
+        this.library.find((l) => l.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
+        this.library.find((l) => l.title.toLowerCase() === (sub.official || sub.title).toLowerCase());
+      const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
       if (lib) {
         sub.have_eps = lib.have_eps;
-        sub.missing_eps = Math.max(0, sub.total_eps - lib.have_eps);
+        sub.missing_eps = Math.max(0, effTotal - lib.have_eps);
         sub.special_eps = lib.special_eps;
         lib.updated_at = t;
+      } else {
+        sub.have_eps = 0;
+        sub.special_eps = 0;
+        sub.missing_eps = effTotal > 0 ? effTotal : 1;
       }
+      const pol = this.applyCompletionPolicy(sub);
+      if (pol.reopened) reopenedCount += 1;
     }
     const files = this.getLibraryFileTotal();
+    const reopenNote =
+      reopenedCount > 0 ? `（其中 ${reopenedCount} 个已完成订阅已恢复为追更中）` : '';
     this.addLog(
       'INFO',
       'Emby库读取',
-      `已对齐媒体库索引：${this.library.length} 部影视作品（${files} 个媒体文件）`
+      `已对齐媒体库索引：${this.library.length} 部影视作品（${files} 个媒体文件）${reopenNote}`
     );
     this.persist();
     return { items: this.library.length, files };
