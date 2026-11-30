@@ -5,6 +5,37 @@ let runningTick = false;
 let lastPollAllAt = 0;
 let lastEmbySyncAt = 0;
 let lastCleanEmptyAt = 0;
+let lastSkipWatchAt = 0;
+let lastCheckinAttemptAt = 0;
+let lastAiReviewAt = 0;
+let lastDailyAttemptAt = 0;
+let lastStrmSyncAt = 0;
+
+function getShanghaiNow(): { ymd: string; hm: string } {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const y = parts.find((p) => p.type === 'year')?.value || '';
+    const m = parts.find((p) => p.type === 'month')?.value || '';
+    const d = parts.find((p) => p.type === 'day')?.value || '';
+    const hh = parts.find((p) => p.type === 'hour')?.value || '00';
+    const mm = parts.find((p) => p.type === 'minute')?.value || '00';
+    if (y && m && d) {
+      return { ymd: `${y}-${m}-${d}`, hm: `${hh === '24' ? '00' : hh}:${mm}` };
+    }
+  } catch {
+    // fallback
+  }
+  const iso = new Date().toISOString();
+  return { ymd: iso.slice(0, 10), hm: iso.slice(11, 16) };
+}
 
 export async function runScheduledTick(): Promise<void> {
   if (!store.cfg.jobs_enable || runningTick) return;
@@ -30,7 +61,7 @@ export async function runScheduledTick(): Promise<void> {
       store.persist();
     }
 
-    // 2. Periodic Active Subscription Polling via PanSou -> Match -> 115 Archive
+    // 2. Periodic Active Subscription Polling + Done-Action Long-Cycle Upgrade Polling
     const pollInterval = Math.max(5, store.cfg.poll_interval_min || 30) * 60;
     if (store.cfg.pansou_url && now - lastPollAllAt >= pollInterval) {
       lastPollAllAt = now;
@@ -38,27 +69,126 @@ export async function runScheduledTick(): Promise<void> {
       for (const sub of activeSubs) {
         await store.pollSubscriptionReal(sub.id);
       }
+
+      let donePolled = 0;
+      if (store.cfg.done_action === 'keep') {
+        const doneIntervalSec = Math.max(24, store.cfg.done_poll_hours || 480) * 3600;
+        const dueDoneSubs = store.subs.filter(
+          (s) => s.status === 'done' && now - (s.last_poll_at || 0) >= doneIntervalSec
+        );
+        for (const sub of dueDoneSubs.slice(0, 3)) {
+          await store.pollSubscriptionReal(sub.id);
+          donePolled += 1;
+        }
+      }
+
       const job = store.jobs.find((j) => j.key === 'watchdog');
       if (job) {
         job.last_run_at = now;
         job.last_status = 'ok';
-        job.last_summary = `后台自动轮询完成：已检查 ${activeSubs.length} 个追更中订阅`;
+        job.last_summary = `后台自动轮询完成：已检查 ${activeSubs.length} 个追更中订阅${
+          donePolled > 0 ? `、${donePolled} 个完结洗版订阅` : ''
+        }`;
       }
       store.persist();
     }
 
-    // 3. Periodic 115 Empty Directory Cleanup
+    // 2b. Periodic SkipWatch (疑似误判复核)
+    const skipWatchInterval = Math.max(15, store.cfg.job_skipwatch_min || 60) * 60;
+    if (now - lastSkipWatchAt >= skipWatchInterval) {
+      lastSkipWatchAt = now;
+      store.runSkipWatchReal();
+    }
+
+    // 3. Periodic 115 Empty Directory, 115 Expired Staging & Aliyun Expired Temp Cleanup
     const cleanInterval = Math.max(15, store.cfg.job_clean_empty_min || 60) * 60;
-    if (store.secrets.cookie115 && now - lastCleanEmptyAt >= cleanInterval) {
+    if (
+      (store.secrets.cookie115.trim() || store.secrets.ali_refresh_token.trim()) &&
+      now - lastCleanEmptyAt >= cleanInterval
+    ) {
       lastCleanEmptyAt = now;
-      const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+      const parts: string[] = [];
+      let anyWarn = false;
+
+      if (store.secrets.cookie115.trim()) {
+        const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+        parts.push(cleaned.msg);
+        if (!cleaned.ok) anyWarn = true;
+
+        const expiredClean = await store.clean115ExpiredStagingNow();
+        parts.push(expiredClean.msg);
+        if (!expiredClean.ok) anyWarn = true;
+      }
+      if (store.secrets.ali_refresh_token.trim() && !store.cfg.ali_auth_circuit_open) {
+        const aliClean = await store.cleanAliTempNow();
+        parts.push(aliClean.msg);
+        if (!aliClean.ok) anyWarn = true;
+      }
+
+      const summary = parts.join('；') || '空目录与暂存清理完成';
       const job = store.jobs.find((j) => j.key === 'clean_empty');
       if (job) {
         job.last_run_at = now;
-        job.last_status = cleaned.ok ? 'ok' : 'warn';
-        job.last_summary = cleaned.msg;
+        job.last_status = anyWarn ? 'warn' : 'ok';
+        job.last_summary = summary;
       }
-      store.addLog(cleaned.ok ? 'INFO' : 'WARN', '定时清理空目录', cleaned.msg);
+      store.addLog(anyWarn ? 'WARN' : 'INFO', '定时清理空目录', summary);
+      store.persist();
+    }
+
+    const { ymd, hm } = getShanghaiNow();
+
+    // 4. Daily Automatic 115 Check-in (at or after configured HH:MM in Asia/Shanghai)
+    if (store.cfg.checkin_115_enable && store.secrets.cookie115.trim()) {
+      const targetHm = /^([01]\d|2[0-3]):[0-5]\d$/.test(store.cfg.checkin_115_at || '')
+        ? store.cfg.checkin_115_at
+        : '08:30';
+      if (
+        store.cfg.checkin_115_last_date !== ymd &&
+        hm >= targetHm &&
+        now - lastCheckinAttemptAt >= 3600
+      ) {
+        lastCheckinAttemptAt = now;
+        await store.checkin115Now();
+      }
+    }
+
+    // 5. Periodic AI Pending Review (when waiting items exist and LLM is configured)
+    const aiInterval = Math.max(30, store.cfg.job_ai_review_min || 180) * 60;
+    if (
+      store.cfg.llm_base.trim() &&
+      store.pending.some((p) => p.state === 'wait') &&
+      now - lastAiReviewAt >= aiInterval
+    ) {
+      lastAiReviewAt = now;
+      await store.runAiPendingReview();
+    }
+
+    // 6. Daily Summary Report (once per day at configured HH:MM in Asia/Shanghai)
+    const dailyTargetHm = /^([01]\d|2[0-3]):[0-5]\d$/.test(store.cfg.job_daily_at || '')
+      ? store.cfg.job_daily_at
+      : '09:00';
+    if (
+      store.cfg.daily_report_last_date !== ymd &&
+      hm >= dailyTargetHm &&
+      now - lastDailyAttemptAt >= 3600
+    ) {
+      lastDailyAttemptAt = now;
+      await store.runDailyReport();
+    }
+
+    // 7. Periodic STRM Library Full Sync (independent configurable interval in hours)
+    const strmInterval = Math.max(1, store.cfg.job_strm_sync_hours || 6) * 3600;
+    if (store.cfg.strm_enable && store.secrets.cookie115.trim() && now - lastStrmSyncAt >= strmInterval) {
+      lastStrmSyncAt = now;
+      const strmRes = await store.syncStrmLibraryReal();
+      const job = store.jobs.find((j) => j.key === 'strm_sync');
+      if (job) {
+        job.last_run_at = now;
+        job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
+        job.last_summary = strmRes.msg;
+        job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
+      }
       store.persist();
     }
   } catch (err) {

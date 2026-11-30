@@ -4,25 +4,146 @@ import type {
   MatcherResult,
   MediaCategory,
   MediaRegion,
+  MediaType,
+  SubStatus,
+  TmdbSeasonInfo,
 } from '../types/cloudsub.ts';
 
 /**
  * CloudSub End-to-End Matching, Naming & Automatic Classification Engine (no ttd).
  * Covers:
- * 1. 7-category release tag extraction (res/src/codec/effect/audio/sub/team)
- * 2. words_replace title normalization & QUAL spec stripping
- * 3. Season/Episode & Season 0 special routing
- * 4. Automatic 4-category + region sub-partition classification (电影/剧集/动漫/纪录片)
- * 5. Direct Emby-ready archive path assembly
+ * 1. Built-in anti-censorship Emoji restoration + homophone-aware similarity
+ * 2. 7-category release tag extraction (res/src/codec/effect/audio/sub/team)
+ * 3. words_replace title normalization & QUAL spec stripping
+ * 4. Pure-number episode fallback + TMDB absolute-episode-to-season mapping + Season 0 special routing
+ * 5. Multi-show share folder ownership filtering & companion/franchise discovery
+ * 6. Automatic 4-category + region sub-partition classification (电影/剧集/动漫/纪录片)
  */
 
+export const EMOJI_CENSORSHIP_MAP: Array<[string, string]> = [
+  ['🩸', '血'],
+  ['🦌', '鹿'],
+  ['🐉', '龙'],
+  ['🐲', '龙'],
+  ['🐍', '蛇'],
+  ['🔥', '火'],
+  ['⚔️', '剑'],
+  ['⚔', '剑'],
+  ['🗡️', '剑'],
+  ['🗡', '剑'],
+  ['🔪', '刀'],
+  ['👑', '王'],
+  ['🦊', '狐'],
+  ['👻', '鬼'],
+  ['💀', '骨'],
+  ['☠️', '毒'],
+  ['☠', '毒'],
+  ['🐺', '狼'],
+  ['🐯', '虎'],
+  ['🐅', '虎'],
+  ['🦁', '狮'],
+  ['🦅', '鹰'],
+  ['🕊️', '鸽'],
+  ['🕊', '鸽'],
+  ['🐟', '鱼'],
+  ['🐠', '鱼'],
+  ['🌸', '花'],
+  ['🌹', '花'],
+  ['⭐', '星'],
+  ['🌟', '星'],
+  ['🌙', '月'],
+  ['☀️', '日'],
+  ['☀', '日'],
+  ['⚡', '雷'],
+  ['❄️', '雪'],
+  ['❄', '雪'],
+  ['🌊', '海'],
+  ['🏔️', '山'],
+  ['⛰️', '山'],
+  ['❤️', '爱'],
+  ['❤', '爱'],
+  ['💔', '碎'],
+  ['💣', '爆'],
+  ['🔫', '枪'],
+  ['🛡️', '盾'],
+  ['🛡', '盾'],
+  ['💎', '宝'],
+  ['🔮', '魔'],
+  ['😈', '魔'],
+  ['👿', '魔'],
+  ['🧚', '仙'],
+  ['👼', '天'],
+];
+
 export const WORDS_REPLACE_DEFAULT: Array<[string, string]> = [
+  ['血落大鹿', '血洛大陆'],
   ['第([0-9一二三四五六七八九十]+)季', 'S$1'],
   ['年番(\\d+)', '年番$1'],
   ['国漫', ''],
   ['【[^】]{1,20}】', ''],
   ['\\[[^\\]]{1,24}\\]', ''],
 ];
+
+const RESIDUAL_EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/gu;
+
+const HOMOPHONE_FOLD_MAP: Record<string, string> = {
+  鹿: '陆',
+  落: '洛',
+  杀: '煞',
+  血: '雪',
+  死: '思',
+  鬼: '诡',
+  尸: '师',
+  妖: '遥',
+  魔: '莫',
+  毒: '独',
+  战: '站',
+  神: '申',
+  圣: '盛',
+  皇: '黄',
+  帝: '第',
+  狱: '域',
+  魂: '混',
+  灵: '凌',
+  破: '珀',
+  吞: '屯',
+  噬: '世',
+  劫: '杰',
+  诛: '朱',
+  斩: '展',
+  苍: '仓',
+  穹: '穷',
+  剑: '见',
+  冥: '明',
+  邪: '斜',
+  逆: '匿',
+};
+
+export function restoreCensoredEmojis(raw: string): string {
+  let out = String(raw || '');
+  for (const [emoji, ch] of EMOJI_CENSORSHIP_MAP) {
+    if (out.includes(emoji)) {
+      out = out.split(emoji).join(ch);
+    }
+  }
+  return out;
+}
+
+export function stripResidualEmojis(raw: string): string {
+  return String(raw || '').replace(RESIDUAL_EMOJI_RE, '');
+}
+
+/**
+ * Secondary homophone folding used ONLY for fuzzy similarity scoring
+ * (never mutates canonical TMDB output names).
+ */
+export function fuzzyHomophoneFold(normalized: string): string {
+  let out = '';
+  for (const ch of normalized) {
+    out += HOMOPHONE_FOLD_MAP[ch] || ch;
+  }
+  return out;
+}
 
 const RELEASE_TAG_PATTERNS: Record<string, RegExp> = {
   res: /(8k|4320p?|4k|2160p?|1440p?|2k|1080p?|720p?|480p)/gi,
@@ -75,14 +196,24 @@ export function parseWordsReplaceText(text: string): {
 }
 
 export function normalizeText(raw: string): string {
-  return raw
+  return stripResidualEmojis(restoreCensoredEmojis(raw))
     .toLowerCase()
     .replace(/[\s._\-:：·•/\\()（）【】[\]《》"'`~!@#$%^&*+=?,<>|]+/g, '')
     .trim();
 }
 
 export function applyWordsReplace(input: string, customRules: Array<[string, string]>): string {
-  let out = input;
+  // User custom rules run before default emoji restoration if they explicitly target an emoji,
+  // then built-in emoji restoration + default rules + custom rules again so both raw & restored forms match.
+  let out = String(input || '');
+  for (const [pat, rep] of customRules) {
+    try {
+      out = out.replace(new RegExp(pat, 'gi'), rep);
+    } catch {
+      // Skip invalid rule safely
+    }
+  }
+  out = restoreCensoredEmojis(out);
   for (const [pat, rep] of [...WORDS_REPLACE_DEFAULT, ...customRules]) {
     try {
       out = out.replace(new RegExp(pat, 'gi'), rep);
@@ -90,7 +221,23 @@ export function applyWordsReplace(input: string, customRules: Array<[string, str
       // Skip invalid rule safely
     }
   }
-  return out.replace(/\s+/g, ' ').trim();
+  return stripResidualEmojis(out).replace(/\s+/g, ' ').trim();
+}
+
+export function cleanTitleForDiscovery(
+  rawFolderName: string,
+  customRules: Array<[string, string]> = []
+): string {
+  const replaced = applyWordsReplace(rawFolderName, customRules);
+  const cleaned = replaced
+    .replace(/\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i, '')
+    .replace(QUAL_STRIP_RE, ' ')
+    .replace(/\bS\d{1,2}(?:E\d{1,4})?\b/gi, ' ')
+    .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
+    .replace(/[._\[\]【】()（）]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || stripResidualEmojis(restoreCensoredEmojis(rawFolderName)).trim() || rawFolderName.trim();
 }
 
 export function extractReleaseTags(text: string): Record<string, string[]> {
@@ -286,24 +433,156 @@ function diceSimilarity(a: string, b: string): number {
   return (2 * overlap) / (a.length + b.length - 2);
 }
 
-function parseSeasonAndEpisode(note: string, mediaType: 'movie' | 'tv'): {
+const VIDEO_FILE_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i;
+const RESOLUTION_NUMS = new Set([480, 576, 720, 1080, 1440, 2160, 4320]);
+
+/**
+ * Extracts pure numeric episode numbers from bare filenames like:
+ * - "01.mkv", "002.mp4", "146.mkv", "1100.mp4"
+ * - "[01].mkv", "(12).mp4", "01_4K_60fps.mp4", "01 - 标题.mkv", "剑来 - 05 [1080p].mkv"
+ * Carefully avoids confusing resolutions (1080p/2160p/4K), fps (60fps), bit-depth (10bit),
+ * codec (H265/x265), or years (1990-2035) with episode numbers.
+ */
+export function extractBareEpisodeFromFileName(fileName: string): string | null {
+  const rawBase = String(fileName || '').trim().replace(VIDEO_FILE_EXT_RE, '').trim();
+  if (!rawBase) return null;
+
+  // Case 1: The entire raw filename stem is purely digits (e.g. "01", "146", "720", "1100", "12.5")
+  // Note: pure "720.mkv" or "1080.mkv" has NO "p" suffix and IS episode 720/1080 in long-running anime like One Piece / Conan.
+  const exactPure = rawBase.match(/^[\[\(（【]?\s*(\d{1,4}(?:\.5)?)\s*[\]\)）】]?$/);
+  if (exactPure) {
+    const num = Math.floor(Number(exactPure[1]));
+    if (num >= 1 && num <= 2500 && !(num >= 1950 && num <= 2039)) {
+      return exactPure[1];
+    }
+  }
+
+  // Case 2: Strip quality/codec/fps/audio/year/release tags and check if a clean episode number remains
+  const stripped = rawBase
+    .replace(/\[[^\]]{2,32}\]|【[^】]{2,32}】/g, ' ')
+    .replace(QUAL_STRIP_RE, ' ')
+    .replace(/\b(?:h|x)\.?\s*26[45]\b/gi, ' ')
+    .replace(/\b\d{1,3}\s*(?:fps|帧|bit|声道|ch)\b/gi, ' ')
+    .replace(/\b(?:aac|ddp|ac3|dts|flac)\s*\d(?:\.\d)?\b/gi, ' ')
+    .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
+    .replace(/\bv\d\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!stripped) return null;
+
+  // Remaining string is just a number (e.g. "01_4K_60fps" -> "01", "012 - HEVC" -> "012")
+  const strippedPure = stripped.match(/^[\s._\-–—\[\(（【]*(\d{1,4}(?:\.5)?)[\s._\-–—\]\)）】]*$/);
+  if (strippedPure) {
+    const num = Math.floor(Number(strippedPure[1]));
+    if (num >= 1 && num <= 2500 && !RESOLUTION_NUMS.has(num) && !(num >= 1950 && num <= 2039)) {
+      return strippedPure[1];
+    }
+  }
+
+  // Leading bare episode number followed by title separator: "01 - 第一回" / "012_初入江湖"
+  const leadingMatch = stripped.match(/^[\[\(（【]?\s*(\d{1,4}(?:\.5)?)\s*[\]\)）】]?(?:\s*[-–—_.]\s*|\s+)(?!\d{3,4}[pP])/);
+  if (leadingMatch) {
+    const num = Math.floor(Number(leadingMatch[1]));
+    if (num >= 1 && num <= 2500 && !RESOLUTION_NUMS.has(num) && !(num >= 1950 && num <= 2039)) {
+      return leadingMatch[1];
+    }
+  }
+
+  // Trailing separated number: "剑来 - 05", "海贼王 1100", "吞噬星空_146"
+  const trailingMatch = stripped.match(/(?:^|[\s._\-–—\[\(（【])(\d{1,4}(?:\.5)?)(?:[\]\)）】]|\s*(?:END|完结))?$/i);
+  if (trailingMatch) {
+    const num = Math.floor(Number(trailingMatch[1]));
+    if (num >= 1 && num <= 2500 && !RESOLUTION_NUMS.has(num) && !(num >= 1950 && num <= 2039)) {
+      return trailingMatch[1];
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Converts an absolute episode number (e.g. One Piece E1100 / Donghua E146) into the
+ * matching TMDB Season + Episode using the show's cached TMDB season episode counts.
+ * Only activates when:
+ * - No explicit season was stated in filename/folder
+ * - TMDB has >= 2 regular seasons (season_number >= 1)
+ * - Absolute episode exceeds Season 1's episode count
+ */
+export function mapAbsoluteEpisodeToTmdbSeason(
+  episodeStr: string,
+  seasonMap?: TmdbSeasonInfo[]
+): { season: number; episode: string; mappedFromAbsolute: number } | null {
+  if (!seasonMap || seasonMap.length < 2) return null;
+  const regularSeasons = seasonMap
+    .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+    .sort((a, b) => a.season_number - b.season_number);
+  if (regularSeasons.length < 2) return null;
+
+  const hasHalf = episodeStr.endsWith('.5');
+  const absInt = Math.floor(Number(episodeStr));
+  if (!Number.isFinite(absInt) || absInt <= regularSeasons[0].episode_count) {
+    return null;
+  }
+
+  let offset = 0;
+  for (let i = 0; i < regularSeasons.length; i++) {
+    const s = regularSeasons[i];
+    if (absInt <= offset + s.episode_count) {
+      const epInSeason = absInt - offset;
+      return {
+        season: s.season_number,
+        episode: hasHalf ? `${epInSeason}.5` : String(epInSeason),
+        mappedFromAbsolute: absInt,
+      };
+    }
+    offset += s.episode_count;
+  }
+
+  // Ongoing latest season: episode exceeds slightly stale TMDB count -> place in final season
+  const last = regularSeasons[regularSeasons.length - 1];
+  const prevOffset = offset - last.episode_count;
+  const epInLast = Math.max(1, absInt - prevOffset);
+  return {
+    season: last.season_number,
+    episode: hasHalf ? `${epInLast}.5` : String(epInLast),
+    mappedFromAbsolute: absInt,
+  };
+}
+
+function parseSeasonAndEpisode(
+  note: string,
+  mediaType: 'movie' | 'tv',
+  options?: { fileNameOnly?: string; seasonMap?: TmdbSeasonInfo[] }
+): {
   season: number;
   episode: string | null;
   isSpecial: boolean;
+  hasExplicitSeason: boolean;
+  mappedFromAbsolute?: number;
 } {
   const isSpecial = SPECIAL_RE.test(note);
   if (mediaType === 'movie' && !isSpecial) {
-    return { season: 0, episode: null, isSpecial: false };
+    return { season: 0, episode: null, isSpecial: false, hasExplicitSeason: false };
   }
 
   let season = 1;
-  const sMatch = note.match(/S(\d{1,2})/i) || note.match(/第([0-9一二三四五六七八九十]+)季/);
+  let hasExplicitSeason = false;
+  const sMatch =
+    note.match(/\bS(\d{1,2})\b/i) ||
+    note.match(/S(\d{1,2})\s*E\d/i) ||
+    note.match(/\bSeason\s*(\d{1,2})\b/i) ||
+    note.match(/第\s*([0-9一二三四五六七八九十]+)\s*[季部]/);
   if (sMatch) {
     const rawS = sMatch[1];
     season = CN_NUM[rawS] ?? (parseInt(rawS, 10) || 1);
+    hasExplicitSeason = true;
   } else if (/年番\s*(\d+)/.test(note)) {
     const nf = note.match(/年番\s*(\d+)/);
-    if (nf) season = parseInt(nf[1], 10) || 1;
+    if (nf) {
+      season = parseInt(nf[1], 10) || 1;
+      hasExplicitSeason = true;
+    }
   }
 
   let episode: string | null = null;
@@ -311,12 +590,32 @@ function parseSeasonAndEpisode(note: string, mediaType: 'movie' | 'tv'): {
   if (seMatch) {
     season = parseInt(seMatch[1], 10);
     episode = seMatch[2];
+    hasExplicitSeason = true;
   } else {
     const eMatch =
-      note.match(/(?:EP?|第)\s*(\d{1,4}(?:\.5)?)\s*[集话]?/i) ||
+      note.match(/(?:EP?|第)\s*(\d{1,4}(?:\.5)?)\s*[集话期]?/i) ||
       note.match(/SP\s*(\d{1,2})/i);
     if (eMatch) {
       episode = eMatch[1];
+    }
+  }
+
+  // Fallback for pure numeric filenames inside a named show folder (e.g. "01.mkv", "146.mp4", "[12].mkv")
+  if (!episode && !isSpecial && mediaType === 'tv') {
+    const candidateName = options?.fileNameOnly || note.split(/[\\/]/).pop() || note;
+    const bareEp = extractBareEpisodeFromFileName(candidateName);
+    if (bareEp) {
+      episode = bareEp;
+    }
+  }
+
+  let mappedFromAbsolute: number | undefined;
+  if (!isSpecial && mediaType === 'tv' && !hasExplicitSeason && episode && options?.seasonMap?.length) {
+    const mapped = mapAbsoluteEpisodeToTmdbSeason(episode, options.seasonMap);
+    if (mapped) {
+      season = mapped.season;
+      episode = mapped.episode;
+      mappedFromAbsolute = mapped.mappedFromAbsolute;
     }
   }
 
@@ -325,7 +624,7 @@ function parseSeasonAndEpisode(note: string, mediaType: 'movie' | 'tv'): {
     if (!episode) episode = '01';
   }
 
-  return { season, episode, isSpecial };
+  return { season, episode, isSpecial, hasExplicitSeason, mappedFromAbsolute };
 }
 
 export function evaluateMatchAndNaming(params: {
@@ -346,6 +645,8 @@ export function evaluateMatchAndNaming(params: {
   yearStrict?: boolean;
   minScore?: number;
   note: string;
+  fileNameOnly?: string;
+  seasonMap?: TmdbSeasonInfo[];
   ext?: string;
   customReplaceRules?: Array<[string, string]>;
 }): MatcherResult {
@@ -367,6 +668,8 @@ export function evaluateMatchAndNaming(params: {
     yearStrict = false,
     minScore = 0.72,
     note,
+    fileNameOnly,
+    seasonMap,
     ext = 'mkv',
     customReplaceRules = [],
   } = params;
@@ -381,6 +684,7 @@ export function evaluateMatchAndNaming(params: {
     .trim();
 
   const normCand = normalizeText(strippedNote);
+  const foldedCand = fuzzyHomophoneFold(normCand);
   const candidates = [subTitle, ...alias.split(/[,，]/).map((s) => s.trim()).filter(Boolean)];
   let bestSim = 0;
   let matchedBy = subTitle;
@@ -391,6 +695,16 @@ export function evaluateMatchAndNaming(params: {
     if (normCand.includes(nc)) {
       const coverage = nc.length / Math.max(nc.length, normCand.length);
       sim = Math.max(sim, 0.78 + 0.22 * coverage);
+    }
+    // Homophone-aware fallback for anti-censorship substitutions (e.g. 🩸落大🦌 -> 血落大鹿 ~= 血洛大陆)
+    const fc = fuzzyHomophoneFold(nc);
+    if (fc && foldedCand) {
+      let fSim = diceSimilarity(fc, foldedCand) * 0.94;
+      if (foldedCand.includes(fc)) {
+        const coverage = fc.length / Math.max(fc.length, foldedCand.length);
+        fSim = Math.max(fSim, (0.76 + 0.2 * coverage) * 0.95);
+      }
+      if (fSim > sim) sim = fSim;
     }
     if (sim > bestSim) {
       bestSim = sim;
@@ -428,7 +742,10 @@ export function evaluateMatchAndNaming(params: {
   if (subYear && noteYear === subYear) finalScore = Math.min(1, finalScore + 0.05);
   finalScore = Math.round(finalScore * 100) / 100;
 
-  const { season, episode, isSpecial } = parseSeasonAndEpisode(note, mediaType);
+  const { season, episode, isSpecial, mappedFromAbsolute } = parseSeasonAndEpisode(note, mediaType, {
+    fileNameOnly,
+    seasonMap,
+  });
   const qualityRank = computeQualityRank(tags);
 
   const orderedTagTokens = [
@@ -507,7 +824,9 @@ export function evaluateMatchAndNaming(params: {
     {
       name: '5. 规范改名与分类路由',
       passed: true,
-      detail: `自动归入 ${category} / ${subCategory}${seasonDir ? ` / ${seasonDir}` : ''}`,
+      detail: mappedFromAbsolute
+        ? `绝对集数 E${mappedFromAbsolute} 已按 TMDB 分季换算为 S${String(season).padStart(2, '0')}E${String(episode || '01').padStart(2, '0')}，归入 ${category} / ${subCategory}${seasonDir ? ` / ${seasonDir}` : ''}`
+        : `自动归入 ${category} / ${subCategory}${seasonDir ? ` / ${seasonDir}` : ''}`,
     },
     {
       name: '6. Emby 查重与预洗版评估',
@@ -532,6 +851,7 @@ export function evaluateMatchAndNaming(params: {
     season,
     episode,
     is_special: isSpecial,
+    mapped_from_absolute: mappedFromAbsolute,
     tags,
     tag_string: tagString,
     category,
@@ -544,3 +864,500 @@ export function evaluateMatchAndNaming(params: {
     gates,
   };
 }
+
+export interface CandidateEpisodeCoverage {
+  kind: 'pack' | 'single' | 'unknown';
+  season?: number;
+  episodeNum?: number;
+  maxEp?: number;
+  isComplete?: boolean;
+}
+
+/**
+ * Extracts whether a PanSou candidate note represents a pack ("更新至146集", "全40集", "E01-E24"),
+ * a single episode ("S04E146", "第146集"), or unknown/movie.
+ */
+export function parseCandidateEpisodeRange(note: string, mediaType: 'movie' | 'tv'): CandidateEpisodeCoverage {
+  if (mediaType === 'movie') return { kind: 'unknown' };
+  const text = String(note || '');
+
+  // Explicit episode range or pack upper bound: 更新至146集 / 更至第28话 / 全40集 / E01-E24 / 01-26集
+  const updateMatch = text.match(/(?:更新至|更至|连载至|全)\s*第?\s*(\d{1,4})\s*[集话期]?/i);
+  if (updateMatch) {
+    const maxEp = parseInt(updateMatch[1], 10);
+    if (Number.isFinite(maxEp) && maxEp > 0) {
+      return {
+        kind: 'pack',
+        maxEp,
+        isComplete: /全\s*第?\s*\d+|完结/.test(text),
+      };
+    }
+  }
+
+  const rangeMatch = text.match(/(?:EP?|第)?\s*(\d{1,4})\s*[-~至到]\s*(?:EP?)?\s*(\d{1,4})\s*[集话]?/i);
+  if (rangeMatch) {
+    const start = parseInt(rangeMatch[1], 10);
+    const end = parseInt(rangeMatch[2], 10);
+    if (Number.isFinite(start) && Number.isFinite(end) && end > start && end <= 2000) {
+      return { kind: 'pack', maxEp: end, isComplete: /完结|全集/.test(text) };
+    }
+  }
+
+  if (/(全集|合集|完结|多季|季全)/i.test(text)) {
+    return { kind: 'pack', isComplete: true };
+  }
+
+  // Single episode
+  const parsed = parseSeasonAndEpisode(text, mediaType);
+  if (parsed.episode && !parsed.isSpecial) {
+    const epNum = Math.floor(Number(parsed.episode));
+    if (Number.isFinite(epNum) && epNum > 0) {
+      return { kind: 'single', season: parsed.season, episodeNum: epNum };
+    }
+  }
+
+  return { kind: 'unknown' };
+}
+
+export function computeLibraryQualityRank(qualityText?: string): number {
+  if (!qualityText || !qualityText.trim()) return 0;
+  return computeQualityRank(extractReleaseTags(qualityText));
+}
+
+export interface PriorityAndDedupDecision {
+  priorityScore: number;
+  allow: boolean;
+  isUpgrade: boolean;
+  skipReason?: string;
+}
+
+/**
+ * Computes candidate ranking priority (4K/REMUX/DV quality + 115 native bonus + verified liveness + match score)
+ * and checks Emby library inventory to skip already-owned episodes unless it qualifies as a quality upgrade (洗版).
+ */
+export function evaluateCandidatePriorityAndDedup(params: {
+  cloud: '115' | 'aliyun';
+  valid: 'ok' | 'dead' | 'unknown';
+  note: string;
+  mediaType: 'movie' | 'tv';
+  evalRes: MatcherResult;
+  libCheck: boolean;
+  haveEps: number;
+  missingEps: number;
+  existingQualityText?: string;
+}): PriorityAndDedupDecision {
+  const { cloud, valid, note, mediaType, evalRes, libCheck, haveEps, missingEps, existingQualityText } = params;
+
+  const cloudBonus = cloud === '115' ? 10 : 0;
+  const aliveBonus = valid === 'ok' ? 6 : 0;
+  const scoreBonus = Math.round(evalRes.score * 15);
+  const priorityScore = evalRes.quality_rank + cloudBonus + aliveBonus + scoreBonus;
+
+  if (!libCheck || haveEps <= 0) {
+    return { priorityScore, allow: true, isUpgrade: false };
+  }
+
+  const existingRank = computeLibraryQualityRank(existingQualityText);
+  const isQualityUpgrade = existingRank > 0 && evalRes.quality_rank >= existingRank + 12;
+
+  // Movie dedup / upgrade check
+  if (mediaType === 'movie') {
+    if (isQualityUpgrade) {
+      return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+    }
+    return {
+      priorityScore,
+      allow: false,
+      isUpgrade: false,
+      skipReason: `Emby 库中已存在该电影（现有规格分 ${existingRank || '默认'} vs 候选 ${evalRes.quality_rank}），跳过重复转存`,
+    };
+  }
+
+  // TV / Anime special episode: allow when not duplicate
+  if (evalRes.is_special) {
+    return { priorityScore, allow: true, isUpgrade: false };
+  }
+
+  const cov = parseCandidateEpisodeRange(note, mediaType);
+
+  // If library already has all known episodes (missingEps === 0), only allow clear quality upgrades
+  if (missingEps === 0 && haveEps > 0) {
+    if (isQualityUpgrade) {
+      return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+    }
+    return {
+      priorityScore,
+      allow: false,
+      isUpgrade: false,
+      skipReason: `Emby 剧集已齐（${haveEps} 集）且候选画质（${evalRes.quality_rank}）未显著高于库内版本（${existingRank || '默认'}），跳过`,
+    };
+  }
+
+  // Single episode already covered by haveEps
+  if (cov.kind === 'single' && cov.episodeNum !== undefined && (cov.season || 1) <= 1 && cov.episodeNum <= haveEps) {
+    if (isQualityUpgrade) {
+      return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+    }
+    return {
+      priorityScore,
+      allow: false,
+      isUpgrade: false,
+      skipReason: `Emby 库已有前 ${haveEps} 集，候选为旧集 E${String(cov.episodeNum).padStart(2, '0')} 且非洗版升级，跳过`,
+    };
+  }
+
+  // Pack whose upper episode count is already <= haveEps
+  if (cov.kind === 'pack' && cov.maxEp !== undefined && cov.maxEp <= haveEps) {
+    if (isQualityUpgrade) {
+      return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+    }
+    return {
+      priorityScore,
+      allow: false,
+      isUpgrade: false,
+      skipReason: `Emby 库已有 ${haveEps} 集，候选合集仅更新至第 ${cov.maxEp} 集且非洗版升级，跳过`,
+    };
+  }
+
+  // New episode(s) or pack extending beyond haveEps -> boost priority slightly
+  const newEpBonus =
+    (cov.kind === 'single' && cov.episodeNum !== undefined && cov.episodeNum > haveEps) ||
+    (cov.kind === 'pack' && cov.maxEp !== undefined && cov.maxEp > haveEps)
+      ? 10
+      : 0;
+
+  return {
+    priorityScore: priorityScore + newEpBonus,
+    allow: true,
+    isUpgrade: isQualityUpgrade,
+  };
+}
+
+// ============================================================================
+// Multi-Show Share Folder Filtering & Companion/Franchise Series Detection
+// ============================================================================
+
+const STRUCTURAL_FOLDER_RE =
+  /^(?:season\s*\d+|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期]|年番\s*\d*|sp\d*|ova|oad|特别篇|番外篇?|正片|全集|合集|国漫合集|动漫合集|动画合集|剧集合集|电影合集|影视合集|国漫|动漫|动画|剧集|电视剧|电影|纪录片|资源|视频|4k|2160p|1080p|720p|hdr|dv|杜比视界?|国语|双语|中字|字幕|bd|remux|web-?dl|高码率|60fps|60帧|\d{1,4}\s*[-~至到]\s*\d{1,4}\s*[集话]?|更新至?\d+[集话]?|全\d+[集话]?|剧场版)$/i;
+
+const COMPANION_KEYWORD_RE = /(剧场版|电影版|大电影|前传|外传|衍生|特别篇|movie)/i;
+
+export function isStructuralFolderName(raw: string): boolean {
+  const cleaned = stripResidualEmojis(restoreCensoredEmojis(String(raw || '')))
+    .replace(/[【】\[\]()（）._\-+]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return true;
+  if (STRUCTURAL_FOLDER_RE.test(cleaned)) return true;
+  // Pure quality/tag folder like "4K HDR 60帧"
+  const afterQual = cleaned.replace(QUAL_STRIP_RE, '').replace(/\s+/g, '').trim();
+  if (!afterQual) return true;
+  return false;
+}
+
+export function computeTitleSimilarityFast(
+  candidateText: string,
+  subTitle: string,
+  alias = '',
+  customReplaceRules: Array<[string, string]> = []
+): number {
+  const replaced = applyWordsReplace(candidateText, customReplaceRules);
+  const stripped = replaced
+    .replace(QUAL_STRIP_RE, ' ')
+    .replace(/S\d{1,2}E\d{1,4}(?:\.5)?/gi, ' ')
+    .replace(/\b(19|20)\d{2}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const normCand = normalizeText(stripped);
+  if (!normCand) return 0;
+  const foldedCand = fuzzyHomophoneFold(normCand);
+  const names = [subTitle, ...alias.split(/[,，]/).map((s) => s.trim()).filter(Boolean)];
+  let best = 0;
+  for (const name of names) {
+    const nc = normalizeText(name);
+    if (!nc) continue;
+    let sim = diceSimilarity(nc, normCand);
+    if (normCand.includes(nc)) {
+      const coverage = nc.length / Math.max(nc.length, normCand.length);
+      sim = Math.max(sim, 0.78 + 0.22 * coverage);
+    }
+    const fc = fuzzyHomophoneFold(nc);
+    if (fc && foldedCand) {
+      let fSim = diceSimilarity(fc, foldedCand) * 0.94;
+      if (foldedCand.includes(fc)) {
+        const coverage = fc.length / Math.max(fc.length, foldedCand.length);
+        fSim = Math.max(fSim, (0.76 + 0.2 * coverage) * 0.95);
+      }
+      if (fSim > sim) sim = fSim;
+    }
+    if (sim > best) best = sim;
+  }
+  return Math.round(best * 100) / 100;
+}
+
+function countSharedCjkChars(a: string, b: string): number {
+  const setA = new Set((a.match(/[\u4e00-\u9fff]/g) || []));
+  const setB = new Set((b.match(/[\u4e00-\u9fff]/g) || []));
+  let shared = 0;
+  for (const ch of setA) {
+    if (setB.has(ch)) shared += 1;
+  }
+  return shared;
+}
+
+export interface ShareVideoOwnershipInput {
+  id: string;
+  relFolders: string[];
+  fileName: string;
+}
+
+export interface ShareOwnershipSubRef {
+  id: number;
+  title: string;
+  alias?: string;
+  year?: string;
+  status: SubStatus;
+  mediaType: MediaType;
+}
+
+export type ShareVideoDecision =
+  | { action: 'keep_target' }
+  | { action: 'route_other_sub'; matchedSubId: number; matchedTitle: string }
+  | {
+      action: 'discover_companion';
+      rawFolderName: string;
+      cleanedTitle: string;
+      mediaTypeGuess: MediaType;
+      relationReason: string;
+    }
+  | { action: 'exclude_unrelated'; rawFolderName: string; cleanedTitle: string };
+
+export interface ShareOwnershipAnalysis {
+  decisions: Map<string, ShareVideoDecision>;
+  excludedFolders: string[];
+  discoveredGroups: Array<{
+    rawFolderName: string;
+    cleanedTitle: string;
+    mediaTypeGuess: MediaType;
+    fileCount: number;
+    relationReason: string;
+  }>;
+}
+
+/**
+ * Analyzes unpacked videos from a single PanSou share (115 or Aliyun) to:
+ * 1) Keep videos belonging to the target subscription
+ * 2) Route subfolder shows matching ANOTHER active subscription directly to that subscription
+ * 3) Hold & report companion/franchise/theatrical movie subfolders (e.g. 吞噬星空/🩸落大🦌)
+ *    for user subscription confirmation instead of mis-archiving them
+ * 4) Exclude unsubscribed unrelated shows in multi-show bundles so they never pollute the target library
+ */
+export function analyzeShareVideoOwnership(params: {
+  entries: ShareVideoOwnershipInput[];
+  targetSub: ShareOwnershipSubRef;
+  allSubs: ShareOwnershipSubRef[];
+  customReplaceRules?: Array<[string, string]>;
+}): ShareOwnershipAnalysis {
+  const { entries, targetSub, allSubs, customReplaceRules = [] } = params;
+  const decisions = new Map<string, ShareVideoDecision>();
+  if (entries.length === 0) {
+    return { decisions, excludedFolders: [], discoveredGroups: [] };
+  }
+
+  // Group entries by their most specific non-structural show folder
+  interface FolderBucket {
+    key: string;
+    rawFolder: string;
+    parentShowFolder: string;
+    cleanedTitle: string;
+    entries: ShareVideoOwnershipInput[];
+    targetSim: number;
+    parentTargetSim: number;
+    bestOtherSub: ShareOwnershipSubRef | null;
+    bestOtherSim: number;
+    isCompanionMovieSubfolder: boolean;
+  }
+
+  const buckets = new Map<string, FolderBucket>();
+  const otherSubs = allSubs.filter((s) => s.id !== targetSub.id);
+
+  for (const ent of entries) {
+    const showFolders = ent.relFolders.filter((seg) => !isStructuralFolderName(seg));
+    const rawFolder = showFolders[showFolders.length - 1] || '';
+    const parentShowFolder = showFolders.length >= 2 ? showFolders[showFolders.length - 2] : '';
+    const key = rawFolder ? `${parentShowFolder}///${rawFolder}` : '__root__';
+
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      const cleanedTitle = rawFolder ? cleanTitleForDiscovery(rawFolder, customReplaceRules) : '';
+      const targetSim = rawFolder
+        ? computeTitleSimilarityFast(rawFolder, targetSub.title, targetSub.alias || '', customReplaceRules)
+        : 1;
+      const parentTargetSim = parentShowFolder
+        ? computeTitleSimilarityFast(parentShowFolder, targetSub.title, targetSub.alias || '', customReplaceRules)
+        : 0;
+
+      let bestOtherSub: ShareOwnershipSubRef | null = null;
+      let bestOtherSim = 0;
+      if (rawFolder) {
+        for (const os of otherSubs) {
+          const sim = computeTitleSimilarityFast(rawFolder, os.title, os.alias || '', customReplaceRules);
+          if (sim > bestOtherSim) {
+            bestOtherSim = sim;
+            bestOtherSub = os;
+          }
+        }
+      }
+
+      // Check if this folder is explicitly a theatrical movie / spinoff subfolder of a TV show
+      // e.g. "吞噬星空 剧场版 🩸落大🦌" or "剧场版 血洛大陆" or "吞噬星空/🩸落大🦌"
+      const normTarget = normalizeText(targetSub.title);
+      const normCleaned = normalizeText(cleanedTitle);
+      const strippedTargetFromCleaned = normTarget ? normCleaned.replace(normTarget, '') : normCleaned;
+      const hasDistinctSpinoffSubtitle = strippedTargetFromCleaned.replace(/(剧场版|电影版|大电影|前传|外传|movie)/gi, '').length >= 2;
+      const isCompanionMovieSubfolder = Boolean(
+        rawFolder &&
+          targetSub.mediaType === 'tv' &&
+          ((COMPANION_KEYWORD_RE.test(cleanedTitle) && hasDistinctSpinoffSubtitle) ||
+            (parentTargetSim >= 0.72 && targetSim < 0.58 && normCleaned.length >= 2))
+      );
+
+      bucket = {
+        key,
+        rawFolder,
+        parentShowFolder,
+        cleanedTitle,
+        entries: [],
+        targetSim,
+        parentTargetSim,
+        bestOtherSub,
+        bestOtherSim,
+        isCompanionMovieSubfolder,
+      };
+      buckets.set(key, bucket);
+    }
+    bucket.entries.push(ent);
+  }
+
+  const nonRootBuckets = Array.from(buckets.values()).filter((b) => b.rawFolder !== '');
+  const hasTargetBucket = nonRootBuckets.some(
+    (b) => b.targetSim >= 0.65 && !b.isCompanionMovieSubfolder
+  );
+  const isMultiShowBundle = nonRootBuckets.length >= 2;
+
+  const excludedFoldersSet = new Set<string>();
+  const discoveredGroups: ShareOwnershipAnalysis['discoveredGroups'] = [];
+
+  for (const bucket of buckets.values()) {
+    // 1. Root-level files with no subfolder -> always keep for target
+    if (!bucket.rawFolder) {
+      for (const e of bucket.entries) decisions.set(e.id, { action: 'keep_target' });
+      continue;
+    }
+
+    // 2. Matches ANOTHER existing subscription strongly (including companion movie if already subscribed!)
+    if (
+      bucket.bestOtherSub &&
+      bucket.bestOtherSim >= 0.78 &&
+      (bucket.bestOtherSim >= bucket.targetSim + 0.14 || bucket.isCompanionMovieSubfolder)
+    ) {
+      if (bucket.bestOtherSub.status === 'active') {
+        for (const e of bucket.entries) {
+          decisions.set(e.id, {
+            action: 'route_other_sub',
+            matchedSubId: bucket.bestOtherSub.id,
+            matchedTitle: bucket.bestOtherSub.title,
+          });
+        }
+      } else {
+        excludedFoldersSet.add(bucket.rawFolder);
+        for (const e of bucket.entries) {
+          decisions.set(e.id, {
+            action: 'exclude_unrelated',
+            rawFolderName: bucket.rawFolder,
+            cleanedTitle: bucket.cleanedTitle,
+          });
+        }
+      }
+      continue;
+    }
+
+    // 3. Explicit companion movie / spinoff subfolder (e.g. 吞噬星空/🩸落大🦌 or 吞噬星空剧场版 血洛大陆)
+    if (bucket.isCompanionMovieSubfolder) {
+      const mediaTypeGuess: MediaType =
+        COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) || bucket.entries.length <= 2 ? 'movie' : 'tv';
+      const reason = `在《${targetSub.title}》资源包中发现同系列衍生/剧场版目录「${bucket.rawFolder}」（识别名：${bucket.cleanedTitle}，${bucket.entries.length} 个视频）`;
+      discoveredGroups.push({
+        rawFolderName: bucket.rawFolder,
+        cleanedTitle: bucket.cleanedTitle,
+        mediaTypeGuess,
+        fileCount: bucket.entries.length,
+        relationReason: reason,
+      });
+      for (const e of bucket.entries) {
+        decisions.set(e.id, {
+          action: 'discover_companion',
+          rawFolderName: bucket.rawFolder,
+          cleanedTitle: bucket.cleanedTitle,
+          mediaTypeGuess,
+          relationReason: reason,
+        });
+      }
+      continue;
+    }
+
+    // 4. Multi-show share bundle where target show IS present, and this bucket does NOT match target
+    if (isMultiShowBundle && hasTargetBucket && bucket.targetSim < 0.52) {
+      const sharedCjk = countSharedCjkChars(bucket.cleanedTitle, targetSub.title);
+      const looksLikeCompanion =
+        sharedCjk >= 2 ||
+        COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) ||
+        (nonRootBuckets.length <= 3 && bucket.entries.length <= 2);
+
+      if (looksLikeCompanion) {
+        const mediaTypeGuess: MediaType =
+          COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) || bucket.entries.length <= 2 ? 'movie' : 'tv';
+        const reason = `在《${targetSub.title}》同分享包中发现关联/剧场版目录「${bucket.rawFolder}」（识别名：${bucket.cleanedTitle}，${bucket.entries.length} 个视频）`;
+        discoveredGroups.push({
+          rawFolderName: bucket.rawFolder,
+          cleanedTitle: bucket.cleanedTitle,
+          mediaTypeGuess,
+          fileCount: bucket.entries.length,
+          relationReason: reason,
+        });
+        for (const e of bucket.entries) {
+          decisions.set(e.id, {
+            action: 'discover_companion',
+            rawFolderName: bucket.rawFolder,
+            cleanedTitle: bucket.cleanedTitle,
+            mediaTypeGuess,
+            relationReason: reason,
+          });
+        }
+      } else {
+        excludedFoldersSet.add(bucket.rawFolder);
+        for (const e of bucket.entries) {
+          decisions.set(e.id, {
+            action: 'exclude_unrelated',
+            rawFolderName: bucket.rawFolder,
+            cleanedTitle: bucket.cleanedTitle,
+          });
+        }
+      }
+      continue;
+    }
+
+    // 5. Default: keep for target subscription (preserves single-show shares with abbreviated folder names)
+    for (const e of bucket.entries) {
+      decisions.set(e.id, { action: 'keep_target' });
+    }
+  }
+
+  return {
+    decisions,
+    excludedFolders: Array.from(excludedFoldersSet),
+    discoveredGroups,
+  };
+}
+
+

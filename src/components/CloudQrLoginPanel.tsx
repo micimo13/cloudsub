@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CalendarCheck,
   CheckCircle2,
   LogOut,
   QrCode,
@@ -50,11 +51,12 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
   const [selectedApp, setSelectedApp] = useState<string>('alipaymini');
   const [customApp, setCustomApp] = useState<string>('');
 
-  // 115 QR state
+  // 115 QR & Check-in state
   const [qr115Loading, setQr115Loading] = useState(false);
   const [qr115, setQr115] = useState<Qr115InitResponse | null>(null);
   const [qr115Msg, setQr115Msg] = useState<string>('');
   const [qr115Phase, setQr115Phase] = useState<'idle' | 'waiting' | 'scanned' | 'success' | 'expired'>('idle');
+  const [checkingIn115, setCheckingIn115] = useState(false);
   const timer115Ref = useRef<number | null>(null);
 
   // Aliyun QR state
@@ -292,6 +294,23 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
     }
   };
 
+  const handleCheckin115 = async () => {
+    setCheckingIn115(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/cloud/115/checkin', {
+        method: 'POST',
+        body: '{}',
+      });
+      onToast(res.msg || '115 签到成功');
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+      await onRefresh();
+    } finally {
+      setCheckingIn115(false);
+    }
+  };
+
   const handleSaveAliLogin = async () => {
     if (!aliToken.trim()) return onToast('请先输入阿里云盘 refresh_token', 'error');
     try {
@@ -378,16 +397,54 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
               </div>
 
               {cfg.has_115cookie && (
-                <button
-                  type="button"
-                  onClick={handleLogout115}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-rose-600 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-rose-400"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  清除凭据
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={checkingIn115}
+                    onClick={handleCheckin115}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300 dark:hover:bg-sky-900/60"
+                  >
+                    {checkingIn115 ? (
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CalendarCheck className="h-3.5 w-3.5" />
+                    )}
+                    {checkingIn115 ? '签到中…' : '立即签到'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogout115}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-rose-600 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-rose-400"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    清除凭据
+                  </button>
+                </div>
               )}
             </div>
+
+            {cfg.has_115cookie && (cfg.checkin_115_last_msg || cfg.p115_login_app === 'web') && (
+              <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
+                {cfg.checkin_115_last_msg ? (
+                  <div>
+                    签到状态：
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      {cfg.checkin_115_last_msg}
+                    </span>
+                    {cfg.checkin_115_last_date && (
+                      <span className="ml-1.5 font-mono text-[11px] text-slate-400">
+                        ({cfg.checkin_115_last_date})
+                      </span>
+                    )}
+                  </div>
+                ) : null}
+                {cfg.p115_login_app === 'web' && (
+                  <div className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400">
+                    提示：115 积分签到接口不支持纯网页端（web）Cookie，建议切换为支付宝小程序、电视端或移动端扫码。
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* 115 Device Selector */}
             <div className="space-y-2">

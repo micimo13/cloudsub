@@ -96,7 +96,7 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
                       className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
                     >
                       <Plus className="h-3.5 w-3.5" />
-                      新增订阅并转存
+                      {item.from_staging ? '新增订阅并归档暂存' : '新增订阅并转存'}
                     </button>
                   ) : (
                     <button

@@ -1,0 +1,1204 @@
+import crypto from 'node:crypto';
+import type {
+  DiscoveredSeriesCandidate,
+  MediaCategory,
+  MediaRegion,
+  MediaType,
+  Subscription,
+  TmdbSeasonInfo,
+} from '../types/cloudsub.ts';
+import {
+  clean115DuplicateEpisodesInFolderReal,
+  ensure115PathReal,
+  refreshAliTokenReal,
+  validateServiceUrl,
+} from './drivers.ts';
+import { analyzeShareVideoOwnership, classifyMediaCategory, evaluateMatchAndNaming } from './matcher.ts';
+import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
+
+const UA_115 =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/27.0.6.7';
+const UA_WEB =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const APP_VER_115 = '27.0.6.7';
+const VIDEO_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i;
+const MAX_SIGN_CHECK_BYTES = 8 * 1024 * 1024; // 8 MB safety ceiling for 115 range challenge
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ============================================================================
+// 1. 115 Upload v4.0 Cryptographic Primitives (ECDH secp224r1 + AES-128-CBC + LZ4)
+// ============================================================================
+const CRC_SALT = Buffer.from('^j>WD3Kr?J2gLFjD4W2y@', 'ascii');
+const MD5_SALT = Buffer.from('Qclm8MGWUv59TnrR0XPg', 'ascii');
+
+// 115 Upload v4.0 uncompressed secp224r1 server public key (57 bytes)
+const REMOTE_PUBKEY_115 = Buffer.from([
+  0x04,
+  0x57, 0xa2, 0x92, 0x57, 0xcd, 0x23, 0x20, 0xe5, 0xd6, 0xd1, 0x43, 0x32, 0x2f, 0xa4,
+  0xbb, 0x8a, 0x3c, 0xf9, 0xd3, 0xcc, 0x62, 0x3e, 0xf5, 0xed, 0xac, 0x62, 0xb7, 0x67,
+  0x8a, 0x89, 0xc9, 0x1a, 0x83, 0xba, 0x80, 0x0d, 0x61, 0x29, 0xf5, 0x22, 0xd0, 0x34,
+  0xc8, 0x95, 0xdd, 0x24, 0x65, 0x24, 0x3a, 0xdd, 0xc2, 0x50, 0x95, 0x3b, 0xee, 0xba,
+]);
+
+const CRC32_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    tbl[i] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function lz4BlockDecompress(src: Buffer, maxDst = 0x10000): Buffer {
+  const dst = Buffer.alloc(maxDst);
+  let i = 0;
+  let o = 0;
+  while (i < src.length && o < maxDst) {
+    const token = src[i++];
+    let litLen = token >>> 4;
+    if (litLen === 15) {
+      let b = 0;
+      do {
+        if (i >= src.length) break;
+        b = src[i++];
+        litLen += b;
+      } while (b === 255);
+    }
+    const copyLen = Math.min(litLen, src.length - i, maxDst - o);
+    src.copy(dst, o, i, i + copyLen);
+    i += copyLen;
+    o += copyLen;
+    if (i >= src.length || o >= maxDst) break;
+    if (i + 2 > src.length) break;
+    const offset = src[i] | (src[i + 1] << 8);
+    i += 2;
+    if (offset === 0 || offset > o) break;
+    let matchLen = (token & 0x0f) + 4;
+    if ((token & 0x0f) === 15) {
+      let b = 0;
+      do {
+        if (i >= src.length) break;
+        b = src[i++];
+        matchLen += b;
+      } while (b === 255);
+    }
+    for (let m = 0; m < matchLen && o < maxDst; m++) {
+      dst[o] = dst[o - offset];
+      o++;
+    }
+  }
+  return dst.subarray(0, o);
+}
+
+function lz4DecompressFramed(buf: Buffer): Buffer {
+  const chunks: Buffer[] = [];
+  let pos = 0;
+  while (pos + 2 < buf.length) {
+    const segLen = buf[pos] | (buf[pos + 1] << 8);
+    if (!segLen || pos + 2 + segLen > buf.length) break;
+    chunks.push(lz4BlockDecompress(buf.subarray(pos + 2, pos + 2 + segLen)));
+    pos += 2 + segLen;
+  }
+  return Buffer.concat(chunks);
+}
+
+export class P115EcdhCipher {
+  private readonly pubWithLen: Buffer;
+  private readonly aesKey: Buffer;
+  private readonly aesIv: Buffer;
+
+  constructor() {
+    const ecdh = crypto.createECDH('secp224r1');
+    ecdh.generateKeys();
+    const clientPub = ecdh.getPublicKey(null, 'compressed'); // 29 bytes
+    this.pubWithLen = Buffer.concat([Buffer.from([clientPub.length]), clientPub]); // 30 bytes
+    const secret = ecdh.computeSecret(REMOTE_PUBKEY_115); // 28 bytes
+    this.aesKey = secret.subarray(0, 16);
+    this.aesIv = secret.subarray(secret.length - 16);
+  }
+
+  encodeToken(timestamp: number): string {
+    const tb = Buffer.alloc(4);
+    tb.writeUInt32LE(timestamp >>> 0, 0);
+    const body = Buffer.concat([
+      this.pubWithLen.subarray(0, 15),
+      Buffer.from([0x00, 0x73, 0x00, 0x00, 0x00]),
+      tb,
+      this.pubWithLen.subarray(15, 30),
+      Buffer.from([0x00, 0x01, 0x00, 0x00, 0x00]),
+    ]);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32LE(crc32(Buffer.concat([CRC_SALT, body])), 0);
+    return Buffer.concat([body, crcBuf]).toString('base64');
+  }
+
+  encrypt(plain: Buffer): Buffer {
+    const cipher = crypto.createCipheriv('aes-128-cbc', this.aesKey, this.aesIv);
+    return Buffer.concat([cipher.update(plain), cipher.final()]);
+  }
+
+  decrypt(raw: Buffer): Buffer {
+    const aligned = raw.subarray(0, raw.length & -16);
+    const decipher = crypto.createDecipheriv('aes-128-cbc', this.aesKey, this.aesIv);
+    decipher.setAutoPadding(false);
+    let decrypted = Buffer.concat([decipher.update(aligned), decipher.final()]);
+    const pad = decrypted[decrypted.length - 1];
+    if (pad > 0 && pad < 16 && decrypted.subarray(decrypted.length - pad).every((b) => b === pad)) {
+      decrypted = decrypted.subarray(0, decrypted.length - pad);
+    }
+    return lz4DecompressFramed(decrypted);
+  }
+}
+
+// ============================================================================
+// 2. 115 Upload Info & v4.0 Rapid Upload (秒传) Engine
+// ============================================================================
+const uploadInfoCache = new Map<
+  string,
+  { userId: string; userKey: string; expAt: number }
+>();
+
+export async function get115UploadInfoReal(
+  cookie: string
+): Promise<{ ok: boolean; userId?: string; userKey?: string; error?: string }> {
+  const clean = cookie.trim();
+  if (!clean) return { ok: false, error: '未配置 115 Cookie' };
+
+  const cacheKey = crypto.createHash('sha1').update(clean).digest('hex');
+  const cached = uploadInfoCache.get(cacheKey);
+  if (cached && Date.now() < cached.expAt) {
+    return { ok: true, userId: cached.userId, userKey: cached.userKey };
+  }
+
+  try {
+    const res = await fetch('https://proapi.115.com/app/uploadinfo', {
+      headers: {
+        Cookie: clean,
+        'User-Agent': UA_115,
+        Referer: 'https://115.com/',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      errno?: number;
+      user_id?: number | string;
+      userkey?: string;
+      message?: string;
+      error?: string;
+    } | null;
+
+    if (!json || !json.userkey || !json.user_id) {
+      return {
+        ok: false,
+        error: json?.message || json?.error || '获取 115 上传凭据失败（请重新扫码登录 115）',
+      };
+    }
+
+    const userId = String(json.user_id);
+    const userKey = String(json.userkey);
+    uploadInfoCache.set(cacheKey, {
+      userId,
+      userKey,
+      expAt: Date.now() + 20 * 60 * 1000,
+    });
+    return { ok: true, userId, userKey };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+export function build115InitUploadSignedForm(params: {
+  userId: string;
+  userKey: string;
+  targetCid: string;
+  fileName: string;
+  fileSize: number;
+  sha1: string;
+  preid?: string;
+  signKey?: string;
+  signVal?: string;
+  timestamp?: number;
+}): { timestamp: number; encodedBody: string } {
+  const t = params.timestamp ?? Math.floor(Date.now() / 1000);
+  const fileid = params.sha1.trim().toUpperCase();
+  const filesize = String(Math.max(0, Math.floor(params.fileSize)));
+  const target = `U_1_${params.targetCid || '0'}`;
+  const signKey = params.signKey || '';
+  const signVal = (params.signVal || '').toUpperCase();
+
+  const innerSha1 = crypto
+    .createHash('sha1')
+    .update(`${params.userId}${fileid}${target}0`, 'ascii')
+    .digest('hex');
+  const sig = crypto
+    .createHash('sha1')
+    .update(`${params.userKey}${innerSha1}000000`, 'ascii')
+    .digest('hex')
+    .toUpperCase();
+
+  const uidMd5 = crypto.createHash('md5').update(params.userId, 'ascii').digest('hex');
+  const token = crypto
+    .createHash('md5')
+    .update(MD5_SALT)
+    .update(`${fileid}${filesize}${signKey}${signVal}${params.userId}${t}${uidMd5}${APP_VER_115}`, 'ascii')
+    .digest('hex');
+
+  const rawEntries: Array<[string, string]> = [
+    ['appid', '0'],
+    ['appversion', APP_VER_115],
+    ['fileid', fileid],
+    ['filename', params.fileName],
+    ['filesize', filesize],
+    ['preid', (params.preid || '').toUpperCase()],
+    ['sig', sig],
+    ['sign_key', signKey],
+    ['sign_val', signVal],
+    ['t', String(t)],
+    ['target', target],
+    ['token', token],
+    ['userid', params.userId],
+  ];
+  const entries = rawEntries
+    .filter(([, v]) => v !== '')
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  const qs = new URLSearchParams();
+  for (const [k, v] of entries) {
+    qs.set(k, v);
+  }
+  return { timestamp: t, encodedBody: qs.toString() };
+}
+
+interface InitUpload115Resp {
+  status?: number;
+  statuscode?: number;
+  statusmsg?: string;
+  pickcode?: string;
+  sign_key?: string;
+  sign_check?: string;
+  data?: {
+    pickcode?: string;
+    file_id?: string;
+    file_name?: string;
+  };
+}
+
+async function call115InitUploadOnce(params: {
+  cookie: string;
+  cipher: P115EcdhCipher;
+  userId: string;
+  userKey: string;
+  targetCid: string;
+  fileName: string;
+  fileSize: number;
+  sha1: string;
+  preid?: string;
+  signKey?: string;
+  signVal?: string;
+}): Promise<{ ok: boolean; resp?: InitUpload115Resp; error?: string }> {
+  const { timestamp, encodedBody } = build115InitUploadSignedForm({
+    userId: params.userId,
+    userKey: params.userKey,
+    targetCid: params.targetCid,
+    fileName: params.fileName,
+    fileSize: params.fileSize,
+    sha1: params.sha1,
+    preid: params.preid,
+    signKey: params.signKey,
+    signVal: params.signVal,
+  });
+
+  const kEc = params.cipher.encodeToken(timestamp);
+  const encryptedBody = params.cipher.encrypt(Buffer.from(encodedBody, 'utf8'));
+
+  try {
+    const res = await fetch(
+      `https://uplb.115.com/4.0/initupload.php?k_ec=${encodeURIComponent(kEc)}`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: params.cookie,
+          'User-Agent': UA_115,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new Uint8Array(encryptedBody),
+        signal: AbortSignal.timeout(25000),
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, error: `115 秒传接口返回 HTTP ${res.status}` };
+    }
+    const raw = Buffer.from(await res.arrayBuffer());
+    const plainText = params.cipher.decrypt(raw).toString('utf8');
+    const json = JSON.parse(plainText) as InitUpload115Resp;
+    return { ok: true, resp: json };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+export async function rapidUpload115BySha1Real(params: {
+  cookie: string;
+  targetCid: string;
+  fileName: string;
+  fileSize: number;
+  sha1: string;
+  fetchByteRange: (start: number, end: number) => Promise<Buffer>;
+}): Promise<{
+  ok: boolean;
+  rapidHit: boolean;
+  pickCode?: string;
+  msg: string;
+}> {
+  if (!/^[a-fA-F0-9]{40}$/.test(params.sha1.trim())) {
+    return { ok: false, rapidHit: false, msg: '文件缺少有效 SHA1，无法执行 115 秒传' };
+  }
+  const info = await get115UploadInfoReal(params.cookie);
+  if (!info.ok || !info.userId || !info.userKey) {
+    return { ok: false, rapidHit: false, msg: info.error || '无法获取 115 上传凭据' };
+  }
+
+  const cipher = new P115EcdhCipher();
+  let signKey = '';
+  let signVal = '';
+
+  // Up to 3 rounds (round 1 initial SHA1 check, round 2-3 sign_check byte-range challenge if requested)
+  for (let round = 0; round < 3; round++) {
+    if (round > 0) await sleep(350);
+    const call = await call115InitUploadOnce({
+      cookie: params.cookie,
+      cipher,
+      userId: info.userId,
+      userKey: info.userKey,
+      targetCid: params.targetCid,
+      fileName: params.fileName,
+      fileSize: params.fileSize,
+      sha1: params.sha1,
+      signKey,
+      signVal,
+    });
+
+    if (!call.ok || !call.resp) {
+      return { ok: false, rapidHit: false, msg: call.error || '115 秒传请求失败' };
+    }
+
+    const r = call.resp;
+    const status = Number(r.status ?? 0);
+
+    // status === 2 -> Instant rapid-upload hit!
+    if (status === 2) {
+      const pc = String(r.pickcode || r.data?.pickcode || '').trim();
+      return {
+        ok: true,
+        rapidHit: true,
+        pickCode: pc,
+        msg: `115 秒传命中成功${pc ? ` (pc=${pc})` : ''}`,
+      };
+    }
+
+    // status === 7 -> Secondary byte-range SHA1 challenge (sign_check = "start-end")
+    if (status === 7 && r.sign_key && r.sign_check) {
+      const parts = String(r.sign_check).split('-').map((n) => Number(n));
+      const start = parts[0];
+      const end = parts[1];
+      if (
+        parts.length !== 2 ||
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        end < start ||
+        end - start + 1 > MAX_SIGN_CHECK_BYTES
+      ) {
+        return {
+          ok: false,
+          rapidHit: false,
+          msg: `115 二次校验区间异常：${r.sign_check}`,
+        };
+      }
+
+      try {
+        const rangeBytes = await params.fetchByteRange(start, end);
+        signKey = String(r.sign_key);
+        signVal = crypto.createHash('sha1').update(rangeBytes).digest('hex').toUpperCase();
+        continue;
+      } catch (err) {
+        return {
+          ok: false,
+          rapidHit: false,
+          msg: `拉取阿里云盘二次校验分片失败：${(err as Error).message}`,
+        };
+      }
+    }
+
+    // status === 1 -> Not found in 115 rapid-upload pool (requires real upload)
+    if (status === 1) {
+      return {
+        ok: false,
+        rapidHit: false,
+        msg: '115 秒传库暂未收录该文件 SHA1（未命中秒传，建议优先选用 115 原链）',
+      };
+    }
+
+    return {
+      ok: false,
+      rapidHit: false,
+      msg: `115 秒传返回状态 ${status}${r.statusmsg ? `：${r.statusmsg}` : ''}`,
+    };
+  }
+
+  return { ok: false, rapidHit: false, msg: '115 秒传二次校验超过重试上限' };
+}
+
+// ============================================================================
+// 3. Aliyun Drive Share Parser & File Copy / Hash / Range Challenge Driver
+// ============================================================================
+export function parseAliShareUrl(
+  rawUrl: string
+): { shareId: string; parentFileId: string; pwd: string } | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    const isAliHost =
+      host === 'alipan.com' ||
+      host.endsWith('.alipan.com') ||
+      host === 'aliyundrive.com' ||
+      host.endsWith('.aliyundrive.com');
+    if (!isAliHost) return null;
+
+    const m = parsed.pathname.match(/\/s\/([A-Za-z0-9_-]+)/);
+    if (!m) return null;
+    const folderMatch = parsed.pathname.match(/\/folder\/([A-Za-z0-9_-]+)/);
+    const pwd =
+      parsed.searchParams.get('pwd') ||
+      parsed.searchParams.get('password') ||
+      parsed.searchParams.get('p') ||
+      '';
+    return {
+      shareId: m[1],
+      parentFileId: folderMatch ? folderMatch[1] : 'root',
+      pwd: pwd.trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface AliShareFile {
+  fileId: string;
+  name: string;
+  size: number;
+  sha1: string;
+  type: 'file' | 'folder';
+  relFolders: string[];
+  parentHint: string;
+}
+
+async function getAliShareTokenReal(
+  shareId: string,
+  sharePwd: string
+): Promise<{ ok: boolean; shareToken?: string; error?: string }> {
+  try {
+    const res = await fetch('https://api.aliyundrive.com/v2/share_link/get_share_token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+        Referer: 'https://www.alipan.com/',
+      },
+      body: JSON.stringify({
+        share_id: shareId,
+        share_pwd: sharePwd || '',
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      share_token?: string;
+      message?: string;
+      code?: string;
+    } | null;
+    if (!res.ok || !json?.share_token) {
+      return {
+        ok: false,
+        error: json?.message || json?.code || `获取阿里云盘分享令牌失败 (HTTP ${res.status})`,
+      };
+    }
+    return { ok: true, shareToken: json.share_token };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+async function listAliShareVideosReal(params: {
+  shareId: string;
+  shareToken: string;
+  parentFileId: string;
+  maxDepth?: number;
+  maxFiles?: number;
+}): Promise<{ ok: boolean; files: AliShareFile[]; error?: string }> {
+  const maxDepth = params.maxDepth ?? 4;
+  const maxFiles = params.maxFiles ?? 40;
+  const videos: AliShareFile[] = [];
+
+  const walk = async (parentId: string, relFolders: string[], depth: number): Promise<string | null> => {
+    if (depth > maxDepth || videos.length >= maxFiles) return null;
+    let marker = '';
+    for (let page = 0; page < 5 && videos.length < maxFiles; page++) {
+      await sleep(220);
+      const res = await fetch('https://api.aliyundrive.com/adrive/v2/file/list_by_share', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': UA_WEB,
+          'x-share-token': params.shareToken,
+          Referer: 'https://www.alipan.com/',
+        },
+        body: JSON.stringify({
+          share_id: params.shareId,
+          parent_file_id: parentId || 'root',
+          limit: 100,
+          marker,
+          order_by: 'name',
+          order_direction: 'ASC',
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        items?: Array<{
+          file_id?: string;
+          name?: string;
+          size?: number;
+          type?: string;
+          content_hash?: string;
+        }>;
+        next_marker?: string;
+        message?: string;
+      } | null;
+
+      if (!res.ok || !json?.items) {
+        return json?.message || `读取阿里云盘分享目录失败 (HTTP ${res.status})`;
+      }
+
+      for (const it of json.items) {
+        const fid = String(it.file_id || '');
+        const name = String(it.name || '');
+        if (!fid || !name) continue;
+        if (it.type === 'folder') {
+          const subErr = await walk(fid, [...relFolders, name], depth + 1);
+          if (subErr && videos.length === 0) return subErr;
+        } else if (VIDEO_EXT_RE.test(name)) {
+          videos.push({
+            fileId: fid,
+            name,
+            size: Number(it.size || 0),
+            sha1: String(it.content_hash || '').toUpperCase(),
+            type: 'file',
+            relFolders,
+            parentHint: relFolders.join(' '),
+          });
+          if (videos.length >= maxFiles) break;
+        }
+      }
+
+      marker = String(json.next_marker || '');
+      if (!marker) break;
+    }
+    return null;
+  };
+
+  const err = await walk(params.parentFileId || 'root', [], 0);
+  if (err && videos.length === 0) {
+    return { ok: false, files: [], error: err };
+  }
+  return { ok: true, files: videos };
+}
+
+async function createAliTempFolderReal(params: {
+  accessToken: string;
+  driveId: string;
+  parentFileId: string;
+  folderName: string;
+}): Promise<{ ok: boolean; fileId?: string; error?: string }> {
+  try {
+    const res = await fetch('https://api.aliyundrive.com/adrive/v2/file/createWithFolders', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+      },
+      body: JSON.stringify({
+        drive_id: params.driveId,
+        parent_file_id: params.parentFileId || 'root',
+        name: params.folderName,
+        type: 'folder',
+        check_name_mode: 'auto_rename',
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const json = (await res.json().catch(() => null)) as { file_id?: string; message?: string } | null;
+    if (!res.ok || !json?.file_id) {
+      return { ok: false, error: json?.message || `创建阿里云盘暂存目录失败 (HTTP ${res.status})` };
+    }
+    return { ok: true, fileId: json.file_id };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+async function copyAliShareFileReal(params: {
+  accessToken: string;
+  shareToken: string;
+  shareId: string;
+  fileId: string;
+  toDriveId: string;
+  toParentFileId: string;
+}): Promise<{ ok: boolean; copiedFileId?: string; error?: string }> {
+  try {
+    const res = await fetch('https://api.aliyundrive.com/adrive/v2/file/copy', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'x-share-token': params.shareToken,
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+      },
+      body: JSON.stringify({
+        file_id: params.fileId,
+        share_id: params.shareId,
+        auto_rename: true,
+        to_drive_id: params.toDriveId,
+        to_parent_file_id: params.toParentFileId,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const json = (await res.json().catch(() => null)) as { file_id?: string; message?: string } | null;
+    if (!res.ok || !json?.file_id) {
+      return { ok: false, error: json?.message || `阿里云盘转存暂存区失败 (HTTP ${res.status})` };
+    }
+    return { ok: true, copiedFileId: json.file_id };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+async function getAliFileMetaReal(params: {
+  accessToken: string;
+  driveId: string;
+  fileId: string;
+}): Promise<{ ok: boolean; size?: number; sha1?: string; name?: string; error?: string }> {
+  try {
+    const res = await fetch('https://api.aliyundrive.com/v2/file/get', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+      },
+      body: JSON.stringify({
+        drive_id: params.driveId,
+        file_id: params.fileId,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      name?: string;
+      size?: number;
+      content_hash?: string;
+      content_hash_name?: string;
+      message?: string;
+    } | null;
+    if (!res.ok || !json) {
+      return { ok: false, error: json?.message || `读取阿里云盘文件信息失败 (HTTP ${res.status})` };
+    }
+    return {
+      ok: true,
+      name: String(json.name || ''),
+      size: Number(json.size || 0),
+      sha1: String(json.content_hash || '').toUpperCase(),
+    };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+async function getAliDownloadUrlReal(params: {
+  accessToken: string;
+  driveId: string;
+  fileId: string;
+}): Promise<{ ok: boolean; url?: string; error?: string }> {
+  try {
+    const res = await fetch('https://api.aliyundrive.com/v2/file/get_download_url', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+      },
+      body: JSON.stringify({
+        drive_id: params.driveId,
+        file_id: params.fileId,
+        expire_sec: 900,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const json = (await res.json().catch(() => null)) as { url?: string; message?: string } | null;
+    if (!res.ok || !json?.url) {
+      return { ok: false, error: json?.message || `获取阿里云盘直链失败 (HTTP ${res.status})` };
+    }
+    const urlCheck = validateServiceUrl(json.url, { allowLan: false });
+    if (!urlCheck.ok) {
+      return { ok: false, error: `阿里云盘直链地址校验未通过：${urlCheck.reason}` };
+    }
+    return { ok: true, url: json.url };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+async function trashAliFileReal(params: {
+  accessToken: string;
+  driveId: string;
+  fileId: string;
+}): Promise<void> {
+  try {
+    await fetch('https://api.aliyundrive.com/v2/recyclebin/trash', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+      },
+      body: JSON.stringify({
+        drive_id: params.driveId,
+        file_id: params.fileId,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch {
+    // Non-fatal cleanup error
+  }
+}
+
+// ============================================================================
+// 4. Full End-to-End Pipeline: Aliyun Share -> Save Temp -> SHA1 + Range -> 115 秒传 -> STRM
+// ============================================================================
+export async function aliShareRapidTransferTo115Real(params: {
+  cookie115: string;
+  aliRefreshToken: string;
+  onRotatedAliToken?: (newRt: string) => void;
+  onAliFatalAuth?: () => void;
+  aliParentId: string;
+  shareUrl: string;
+  sharePw?: string;
+  libraryRootCid: string;
+  sourceSubId?: number;
+  title: string;
+  year: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  genres: string[];
+  region: MediaRegion;
+  categoryOverride?: MediaCategory | '';
+  alias?: string;
+  overview?: string;
+  seasonMap?: TmdbSeasonInfo[];
+  allSubs?: Subscription[];
+  customReplaceRules?: Array<[string, string]>;
+  categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
+  upgradeDeleteOld?: boolean;
+  strmConfig?: {
+    enable: boolean;
+    dir: string;
+    baseUrl: string;
+    secret: string;
+  };
+}): Promise<{
+  ok: boolean;
+  rapidCount: number;
+  missedCount: number;
+  strmGenerated: number;
+  excludedCount?: number;
+  routedOtherCount?: number;
+  discoveredSeries?: DiscoveredSeriesCandidate[];
+  msg: string;
+}> {
+  if (!params.cookie115.trim()) {
+    return { ok: false, rapidCount: 0, missedCount: 0, strmGenerated: 0, msg: '未登录 115 网盘，无法执行秒传' };
+  }
+  if (!params.aliRefreshToken.trim()) {
+    return {
+      ok: false,
+      rapidCount: 0,
+      missedCount: 0,
+      strmGenerated: 0,
+      msg: '未登录阿里云盘（阿里→115 秒传需要先在「网盘与分类路径」扫码登录阿里云盘以读取文件 SHA1 与校验分片）',
+    };
+  }
+
+  const parsedShare = parseAliShareUrl(params.shareUrl);
+  if (!parsedShare) {
+    return {
+      ok: false,
+      rapidCount: 0,
+      missedCount: 0,
+      strmGenerated: 0,
+      msg: '无法解析阿里云盘分享链接（仅支持 alipan.com / aliyundrive.com 分享链接）',
+    };
+  }
+
+  // 1. Refresh Aliyun access_token
+  const aliAuth = await refreshAliTokenReal(params.aliRefreshToken, params.onRotatedAliToken);
+  if (!aliAuth.ok || !aliAuth.accessToken || !aliAuth.driveId) {
+    if (aliAuth.fatalAuth && params.onAliFatalAuth) {
+      params.onAliFatalAuth();
+    }
+    return {
+      ok: false,
+      rapidCount: 0,
+      missedCount: 0,
+      strmGenerated: 0,
+      msg: `阿里云盘认证失败：${aliAuth.msg}`,
+    };
+  }
+
+  // 2. Get share_token & list video files in the share
+  const stRes = await getAliShareTokenReal(parsedShare.shareId, params.sharePw?.trim() || parsedShare.pwd);
+  if (!stRes.ok || !stRes.shareToken) {
+    return {
+      ok: false,
+      rapidCount: 0,
+      missedCount: 0,
+      strmGenerated: 0,
+      msg: stRes.error || '阿里云盘分享链接已失效或提取码错误',
+    };
+  }
+
+  const listRes = await listAliShareVideosReal({
+    shareId: parsedShare.shareId,
+    shareToken: stRes.shareToken,
+    parentFileId: parsedShare.parentFileId,
+  });
+  if (!listRes.ok || listRes.files.length === 0) {
+    return {
+      ok: false,
+      rapidCount: 0,
+      missedCount: 0,
+      strmGenerated: 0,
+      msg: listRes.error || '阿里云盘分享中未发现可秒传的视频文件',
+    };
+  }
+
+  // 3. Create isolated temp folder in user's Aliyun Drive
+  const tempFolder = await createAliTempFolderReal({
+    accessToken: aliAuth.accessToken,
+    driveId: aliAuth.driveId,
+    parentFileId: params.aliParentId || 'root',
+    folderName: `CloudSub_Rapid_${Date.now()}`,
+  });
+  if (!tempFolder.ok || !tempFolder.fileId) {
+    return {
+      ok: false,
+      rapidCount: 0,
+      missedCount: 0,
+      strmGenerated: 0,
+      msg: tempFolder.error || '无法在阿里云盘创建秒传暂存目录',
+    };
+  }
+
+  // 4. Multi-show share ownership filtering before copying into Aliyun temp
+  const ownership = analyzeShareVideoOwnership({
+    entries: listRes.files.map((f) => ({
+      id: f.fileId,
+      relFolders: f.relFolders,
+      fileName: f.name,
+    })),
+    targetSub: {
+      id: params.sourceSubId || 0,
+      title: params.title,
+      alias: params.alias,
+      year: params.year,
+      status: 'active',
+      mediaType: params.mediaType,
+    },
+    allSubs: (params.allSubs || []).map((s) => ({
+      id: s.id,
+      title: s.official || s.title,
+      alias: s.alias,
+      year: s.year,
+      status: s.status,
+      mediaType: s.media_type,
+    })),
+    customReplaceRules: params.customReplaceRules,
+  });
+
+  const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => ({
+    rawFolderName: g.rawFolderName,
+    cleanedTitle: g.cleanedTitle,
+    mediaTypeGuess: g.mediaTypeGuess,
+    fileCount: g.fileCount,
+    relationReason: g.relationReason,
+    sourceSubId: params.sourceSubId || 0,
+    sourceSubTitle: params.title,
+    cloud: 'aliyun',
+    shareUrl: params.shareUrl,
+    sharePw: params.sharePw?.trim() || parsedShare.pwd,
+    fromStaging: false,
+  }));
+
+  const cls = classifyMediaCategory({
+    mediaType: params.mediaType,
+    genres: params.genres,
+    region: params.region,
+    categoryDirs: params.categoryDirs,
+    categoryOverride: params.categoryOverride,
+    title: params.title,
+    alias: params.alias,
+    overview: params.overview,
+  });
+  const catRootName = cls.categoryFolder;
+  const showDirName = `${params.title}${params.year ? ` (${params.year})` : ''}${params.tmdbId ? ` {tmdb-${params.tmdbId}}` : ''}`;
+
+  let rapidCount = 0;
+  let missedCount = 0;
+  let strmGenerated = 0;
+  let excludedCount = 0;
+  let routedOtherCount = 0;
+  let lastError = '';
+
+  try {
+    for (const srcFile of listRes.files) {
+      const decision = ownership.decisions.get(srcFile.fileId) || { action: 'keep_target' as const };
+      if (decision.action === 'exclude_unrelated') {
+        excludedCount += 1;
+        continue;
+      }
+      if (decision.action === 'discover_companion') {
+        continue;
+      }
+
+      const routedSub =
+        decision.action === 'route_other_sub'
+          ? (params.allSubs || []).find((s) => s.id === decision.matchedSubId)
+          : undefined;
+
+      const effTitle = routedSub ? routedSub.official || routedSub.title : params.title;
+      const effYear = routedSub ? routedSub.year : params.year;
+      const effTmdbId = routedSub ? routedSub.tmdb_id : params.tmdbId;
+      const effMediaType: MediaType = routedSub ? routedSub.media_type : params.mediaType;
+      const effGenres = routedSub ? routedSub.genres : params.genres;
+      const effRegion = routedSub ? routedSub.region : params.region;
+      const effCatOverride = routedSub ? routedSub.category_override : params.categoryOverride;
+      const effAlias = routedSub ? routedSub.alias : params.alias;
+      const effOverview = routedSub ? routedSub.overview : params.overview;
+      const effSeasonMap = routedSub ? routedSub.season_map : params.seasonMap;
+
+      const effCls = routedSub
+        ? classifyMediaCategory({
+            mediaType: effMediaType,
+            genres: effGenres,
+            region: effRegion,
+            categoryDirs: params.categoryDirs,
+            categoryOverride: effCatOverride,
+            title: effTitle,
+            alias: effAlias,
+            overview: effOverview,
+          })
+        : cls;
+      const effShowDir = `${effTitle}${effYear ? ` (${effYear})` : ''}${effTmdbId ? ` {tmdb-${effTmdbId}}` : ''}`;
+
+      await sleep(300);
+
+      // Copy into Aliyun temp folder so we have authoritative SHA1 + download URL for sign_check
+      const copied = await copyAliShareFileReal({
+        accessToken: aliAuth.accessToken,
+        shareToken: stRes.shareToken,
+        shareId: parsedShare.shareId,
+        fileId: srcFile.fileId,
+        toDriveId: aliAuth.driveId,
+        toParentFileId: tempFolder.fileId,
+      });
+      if (!copied.ok || !copied.copiedFileId) {
+        missedCount += 1;
+        lastError = copied.error || '转存到阿里暂存区失败';
+        continue;
+      }
+
+      const meta = await getAliFileMetaReal({
+        accessToken: aliAuth.accessToken,
+        driveId: aliAuth.driveId,
+        fileId: copied.copiedFileId,
+      });
+      const sha1 = meta.sha1 || srcFile.sha1;
+      const fileSize = meta.size || srcFile.size;
+      if (!sha1 || fileSize <= 0) {
+        missedCount += 1;
+        lastError = `文件「${srcFile.name}」未返回有效 SHA1`;
+        continue;
+      }
+
+      // Compute canonical TMDB filename & 4-category 115 folder path (with parent folder context + seasonMap)
+      const ext = srcFile.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+      const hasOwnSeason = /\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+/i.test(
+        srcFile.name
+      );
+      const evalNote = !hasOwnSeason && srcFile.parentHint ? `${srcFile.parentHint} ${srcFile.name}` : srcFile.name;
+
+      const evaluated = evaluateMatchAndNaming({
+        subTitle: effTitle,
+        subYear: effYear,
+        tmdbId: effTmdbId,
+        mediaType: effMediaType,
+        genres: effGenres,
+        region: effRegion,
+        categoryOverride: effCatOverride,
+        alias: effAlias,
+        overview: effOverview,
+        categoryDirs: params.categoryDirs,
+        note: evalNote,
+        fileNameOnly: srcFile.name,
+        seasonMap: effSeasonMap,
+        customReplaceRules: params.customReplaceRules,
+        ext: ext.replace(/^\./, ''),
+      });
+
+      const targetSegments = [effCls.categoryFolder, effCls.subCategory, effShowDir];
+      if (evaluated.season_dir) targetSegments.push(evaluated.season_dir);
+
+      const ensured = await ensure115PathReal(params.cookie115, params.libraryRootCid, targetSegments);
+      if (!ensured.ok || !ensured.cid) {
+        missedCount += 1;
+        lastError = ensured.error || '创建 115 目标归档目录失败';
+        continue;
+      }
+
+      // Lazy download URL fetcher — only invoked if 115 responds with status=7 sign_check!
+      let cachedDlUrl = '';
+      const fetchByteRange = async (start: number, end: number): Promise<Buffer> => {
+        if (!cachedDlUrl) {
+          const dl = await getAliDownloadUrlReal({
+            accessToken: aliAuth.accessToken!,
+            driveId: aliAuth.driveId!,
+            fileId: copied.copiedFileId!,
+          });
+          if (!dl.ok || !dl.url) {
+            throw new Error(dl.error || '无法获取阿里校验直链');
+          }
+          cachedDlUrl = dl.url;
+        }
+        const expectedLen = end - start + 1;
+        const rangeRes = await fetch(cachedDlUrl, {
+          headers: {
+            Range: `bytes=${start}-${end}`,
+            Referer: 'https://www.aliyundrive.com/',
+            'User-Agent': UA_WEB,
+          },
+          signal: AbortSignal.timeout(25000),
+        });
+        if (!rangeRes.ok && rangeRes.status !== 206) {
+          throw new Error(`阿里分片拉取 HTTP ${rangeRes.status}`);
+        }
+        const buf = Buffer.from(await rangeRes.arrayBuffer());
+        if (buf.length < expectedLen) {
+          throw new Error(`分片长度不足 (${buf.length}/${expectedLen})`);
+        }
+        return buf.subarray(0, expectedLen);
+      };
+
+      const rapid = await rapidUpload115BySha1Real({
+        cookie: params.cookie115,
+        targetCid: ensured.cid,
+        fileName: evaluated.formatted_file,
+        fileSize,
+        sha1,
+        fetchByteRange,
+      });
+
+      if (rapid.ok && rapid.rapidHit) {
+        rapidCount += 1;
+        if (routedSub) routedOtherCount += 1;
+        if (params.upgradeDeleteOld) {
+          await clean115DuplicateEpisodesInFolderReal(params.cookie115, ensured.cid, effMediaType);
+        }
+        if (params.strmConfig?.enable && rapid.pickCode) {
+          const wr = writeStrmFile({
+            strmRoot: params.strmConfig.dir,
+            baseUrl: params.strmConfig.baseUrl,
+            secret: params.strmConfig.secret,
+            relativeSegments: targetSegments,
+            mediaFileName: evaluated.formatted_file,
+            pickCode: rapid.pickCode,
+          });
+          if (wr.ok) {
+            strmGenerated += 1;
+            if (wr.strmPath) {
+              recordStrmManifestEntry({
+                strmRoot: params.strmConfig.dir,
+                strmPath: wr.strmPath,
+                fid: '',
+                pickCode: rapid.pickCode,
+                fileName: evaluated.formatted_file,
+              });
+            }
+          }
+        }
+      } else {
+        missedCount += 1;
+        lastError = rapid.msg;
+      }
+    }
+  } finally {
+    // Always clean up temporary Aliyun staging folder so Aliyun Drive stays clean
+    await trashAliFileReal({
+      accessToken: aliAuth.accessToken,
+      driveId: aliAuth.driveId,
+      fileId: tempFolder.fileId,
+    });
+  }
+
+  if (rapidCount === 0) {
+    return {
+      ok: false,
+      rapidCount: 0,
+      missedCount,
+      strmGenerated: 0,
+      excludedCount,
+      routedOtherCount,
+      discoveredSeries,
+      msg: `阿里云盘 → 115 秒传未命中（共 ${listRes.files.length} 个视频）：${lastError || '115 秒传库暂未收录'}`,
+    };
+  }
+
+  const extras: string[] = [];
+  if (routedOtherCount > 0) extras.push(`分流其他订阅 ${routedOtherCount} 个`);
+  if (excludedCount > 0) extras.push(`剔除无关剧 ${excludedCount} 个`);
+  if (discoveredSeries.length > 0) {
+    extras.push(`发现同系列作品 ${discoveredSeries.map((d) => `《${d.cleanedTitle}》`).join('、')}`);
+  }
+  if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 302 STRM`);
+  if (missedCount > 0) extras.push(`另有 ${missedCount} 个未命中秒传库`);
+  const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
+
+  return {
+    ok: true,
+    rapidCount,
+    missedCount,
+    strmGenerated,
+    excludedCount,
+    routedOtherCount,
+    discoveredSeries,
+    msg: `阿里云盘 → 115 SHA1 秒传完成：命中 ${rapidCount}/${listRes.files.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，已自动清理阿里暂存目录`,
+  };
+}

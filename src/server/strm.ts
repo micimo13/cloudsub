@@ -1,13 +1,24 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { list115FilesReal, type P115FileEntry } from './drivers.ts';
+import { delete115Real, list115AllFilesReal, type P115FileEntry } from './drivers.ts';
 
 const UA_115 =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/27.0.6.7';
 
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i;
+const SUBTITLE_EXT_RE = /\.(ass|srt|ssa|sub|sup|vtt)$/i;
 const PICKCODE_RE = /^[A-Za-z0-9]{6,32}$/;
+const STRM_ANCHOR_FILE = '.cloudsub_strm_anchor';
+const STRM_MANIFEST_FILE = '.cloudsub_strm_manifest.json';
+
+export interface StrmManifestEntry {
+  relPath: string;
+  fid: string;
+  pickCode: string;
+  fileName: string;
+  syncedAt: number;
+}
 
 interface DirectLinkCacheEntry {
   url: string;
@@ -125,6 +136,117 @@ export function writeStrmFile(params: {
     return { ok: true, strmPath, changed: true, url: playUrl };
   } catch (err) {
     return { ok: false, changed: false, error: (err as Error).message };
+  }
+}
+
+function getStrmRootResolved(strmRoot: string): string {
+  return path.resolve(strmRoot || path.resolve(process.cwd(), 'data', 'strm'));
+}
+
+function loadStrmManifest(strmRoot: string): Record<string, StrmManifestEntry> {
+  const root = getStrmRootResolved(strmRoot);
+  const manifestPath = path.join(root, STRM_MANIFEST_FILE);
+  if (!fs.existsSync(manifestPath)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, StrmManifestEntry>;
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStrmManifest(strmRoot: string, manifest: Record<string, StrmManifestEntry>): void {
+  const root = getStrmRootResolved(strmRoot);
+  if (!fs.existsSync(root)) fs.mkdirSync(root, { recursive: true });
+  const anchorPath = path.join(root, STRM_ANCHOR_FILE);
+  if (!fs.existsSync(anchorPath)) {
+    fs.writeFileSync(anchorPath, `cloudsub_strm_initialized=${new Date().toISOString()}\n`, 'utf8');
+  }
+  const manifestPath = path.join(root, STRM_MANIFEST_FILE);
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+}
+
+export function recordStrmManifestEntry(params: {
+  strmRoot: string;
+  strmPath: string;
+  fid: string;
+  pickCode: string;
+  fileName: string;
+}): void {
+  try {
+    const root = getStrmRootResolved(params.strmRoot);
+    if (!params.strmPath.startsWith(root + path.sep)) return;
+    const relPath = path.relative(root, params.strmPath).split(path.sep).join('/');
+    const manifest = loadStrmManifest(root);
+    manifest[relPath] = {
+      relPath,
+      fid: params.fid,
+      pickCode: params.pickCode,
+      fileName: params.fileName,
+      syncedAt: Math.floor(Date.now() / 1000),
+    };
+    saveStrmManifest(root, manifest);
+  } catch {
+    // Non-fatal
+  }
+}
+
+function resolveSafeSubtitlePath(strmRoot: string, relativeSegments: string[], subFileName: string): string {
+  const rootResolved = getStrmRootResolved(strmRoot);
+  const safeSegments = relativeSegments.filter((s) => s.trim() !== '').map(sanitizeFsSegment);
+  const safeName = sanitizeFsSegment(subFileName);
+  const targetPath = path.resolve(rootResolved, ...safeSegments, safeName);
+  if (!targetPath.startsWith(rootResolved + path.sep)) {
+    throw new Error('字幕目标路径越界，已拒绝写入');
+  }
+  return targetPath;
+}
+
+function listLocalStrmRelPaths(strmRoot: string): string[] {
+  const root = getStrmRootResolved(strmRoot);
+  if (!fs.existsSync(root)) return [];
+  const results: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (depth > 8) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.strm')) {
+        results.push(path.relative(root, full).split(path.sep).join('/'));
+      }
+    }
+  };
+  walk(root, 0);
+  return results;
+}
+
+function pruneEmptyLocalDirs(dir: string, root: string, depth = 0): void {
+  if (depth > 8 || !fs.existsSync(dir)) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    if (ent.isDirectory()) {
+      pruneEmptyLocalDirs(path.join(dir, ent.name), root, depth + 1);
+    }
+  }
+  if (dir !== root) {
+    try {
+      const after = fs.readdirSync(dir);
+      if (after.length === 0) fs.rmdirSync(dir);
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -249,11 +371,13 @@ export async function resolve115DirectUrlReal(params: {
   }
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 /**
  * Recursively walks the 115 media library root and generates/updates local .strm files
  * pointing to CloudSub's built-in 302 direct-link accelerator.
+ * Supports:
+ * - Optional orphan .strm pruning (pruneOrphans, default true)
+ * - Optional external subtitle sync (.ass/.srt <= 5MB, syncSubtitles, default true)
+ * - Optional delete-cloud-on-missing-STRM (deleteCloudOnMissing, default false) with anchor + mass-delete circuit breaker!
  */
 export async function sync115LibraryToStrmReal(params: {
   cookie: string;
@@ -262,12 +386,19 @@ export async function sync115LibraryToStrmReal(params: {
   baseUrl: string;
   secret: string;
   maxDepth?: number;
+  pruneOrphans?: boolean;
+  syncSubtitles?: boolean;
+  deleteCloudOnMissing?: boolean;
 }): Promise<{
   ok: boolean;
   scannedDirs: number;
   scannedVideos: number;
   createdOrUpdated: number;
   skipped: number;
+  prunedOrphans: number;
+  syncedSubtitles: number;
+  deletedCloudFiles: number;
+  circuitBroken?: boolean;
   msg: string;
 }> {
   if (!params.cookie.trim()) {
@@ -277,23 +408,59 @@ export async function sync115LibraryToStrmReal(params: {
       scannedVideos: 0,
       createdOrUpdated: 0,
       skipped: 0,
+      prunedOrphans: 0,
+      syncedSubtitles: 0,
+      deletedCloudFiles: 0,
       msg: '未登录 115 网盘，无法扫描生成 STRM 文件',
     };
   }
 
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(rootResolved)) {
+    fs.mkdirSync(rootResolved, { recursive: true });
+  }
+  const hasAnchor = fs.existsSync(path.join(rootResolved, STRM_ANCHOR_FILE));
+  const prevManifest = loadStrmManifest(rootResolved);
+  const nextManifest: Record<string, StrmManifestEntry> = {};
+
   const maxDepth = params.maxDepth ?? 6;
+  const pruneOrphans = params.pruneOrphans !== false;
+  const syncSubtitles = params.syncSubtitles !== false;
+  const deleteCloudOnMissing = Boolean(params.deleteCloudOnMissing);
+
   let scannedDirs = 0;
   let scannedVideos = 0;
   let createdOrUpdated = 0;
   let skipped = 0;
+  let prunedOrphans = 0;
+  let syncedSubtitles = 0;
+  let deletedCloudFiles = 0;
+  let rateLimitErr = '';
+  let safetyGuardMsg = '';
+  let circuitBroken = false;
+
+  interface DiscoveredVideo {
+    relPath: string;
+    relSegments: string[];
+    item: P115FileEntry;
+  }
+  interface DiscoveredSubtitle {
+    relSegments: string[];
+    item: P115FileEntry;
+  }
+  const discoveredVideos: DiscoveredVideo[] = [];
+  const discoveredSubs: DiscoveredSubtitle[] = [];
 
   const walk = async (cid: string, relSegments: string[], depth: number): Promise<string | null> => {
-    if (depth > maxDepth) return null;
+    if (rateLimitErr || depth > maxDepth) return null;
     scannedDirs += 1;
-    if (scannedDirs > 1) await sleep(280);
 
-    const listed = await list115FilesReal(params.cookie, cid, 500);
+    const listed = await list115AllFilesReal(params.cookie, cid, 1000);
     if (!listed.ok) {
+      if (listed.rateLimited) {
+        rateLimitErr = listed.error || '115 触发频率保护';
+        return rateLimitErr;
+      }
       return listed.error || '列目录失败';
     }
 
@@ -303,29 +470,41 @@ export async function sync115LibraryToStrmReal(params: {
         dirs.push(item);
       } else if (VIDEO_EXT_RE.test(item.name) && item.pickCode) {
         scannedVideos += 1;
-        const wr = writeStrmFile({
-          strmRoot: params.strmRoot,
-          baseUrl: params.baseUrl,
-          secret: params.secret,
-          relativeSegments: relSegments,
-          mediaFileName: item.name,
-          pickCode: item.pickCode,
-        });
-        if (wr.ok) {
-          if (wr.changed) createdOrUpdated += 1;
-          else skipped += 1;
+        try {
+          const fullStrm = resolveSafeStrmPath(rootResolved, relSegments, item.name);
+          const relPath = path.relative(rootResolved, fullStrm).split(path.sep).join('/');
+          discoveredVideos.push({ relPath, relSegments, item });
+        } catch {
+          // Skip invalid path
         }
+      } else if (syncSubtitles && SUBTITLE_EXT_RE.test(item.name) && item.pickCode && item.size <= 5 * 1024 * 1024) {
+        discoveredSubs.push({ relSegments, item });
       }
     }
 
     for (const d of dirs) {
+      if (rateLimitErr) break;
       const err = await walk(d.fid, [...relSegments, d.name], depth + 1);
+      if (rateLimitErr) return rateLimitErr;
       if (err && depth === 0) return err;
     }
     return null;
   };
 
   const topErr = await walk(params.libraryRootCid || '0', [], 0);
+  if (rateLimitErr) {
+    return {
+      ok: false,
+      scannedDirs,
+      scannedVideos,
+      createdOrUpdated,
+      skipped,
+      prunedOrphans,
+      syncedSubtitles,
+      deletedCloudFiles,
+      msg: `${rateLimitErr}（暂停前已扫描 ${scannedDirs} 个目录）`,
+    };
+  }
   if (topErr && scannedVideos === 0) {
     return {
       ok: false,
@@ -333,9 +512,136 @@ export async function sync115LibraryToStrmReal(params: {
       scannedVideos,
       createdOrUpdated,
       skipped,
+      prunedOrphans,
+      syncedSubtitles,
+      deletedCloudFiles,
       msg: `扫描 115 媒体库失败：${topErr}`,
     };
   }
+
+  // Step A: Optional guarded "Delete STRM -> Sync Delete 115 Cloud File"
+  const deletedCloudRelSet = new Set<string>();
+  const prevKeys = Object.keys(prevManifest);
+  if (deleteCloudOnMissing && hasAnchor && prevKeys.length > 0) {
+    const cloudByRel = new Map(discoveredVideos.map((v) => [v.relPath, v]));
+    const missingCandidates: Array<{ relPath: string; fid: string }> = [];
+
+    for (const relPath of prevKeys) {
+      const cloudMatch = cloudByRel.get(relPath);
+      if (!cloudMatch) continue;
+      const fullPath = path.resolve(rootResolved, relPath);
+      if (fullPath.startsWith(rootResolved + path.sep) && !fs.existsSync(fullPath)) {
+        missingCandidates.push({ relPath, fid: cloudMatch.item.fid });
+      }
+    }
+
+    // Mass-delete safety circuit breaker: prevent volume unmount / accidental clear from wiping 115!
+    const ratio = prevKeys.length > 0 ? missingCandidates.length / prevKeys.length : 0;
+    if (missingCandidates.length > 20 || (prevKeys.length >= 10 && ratio > 0.3)) {
+      circuitBroken = true;
+      safetyGuardMsg = `；触发防误删熔断（检测到 ${missingCandidates.length}/${prevKeys.length} 个 STRM 同时消失，已跳过云盘删除，请检查目录挂载）`;
+    } else if (missingCandidates.length > 0) {
+      const delRes = await delete115Real(
+        params.cookie,
+        missingCandidates.map((m) => m.fid)
+      );
+      if (delRes.ok) {
+        deletedCloudFiles = missingCandidates.length;
+        for (const m of missingCandidates) deletedCloudRelSet.add(m.relPath);
+      } else {
+        safetyGuardMsg = `；同步删除云盘文件失败：${delRes.error || '未知错误'}`;
+      }
+    }
+  }
+
+  // Step B: Write/update active .strm files and build next manifest
+  const activeRelSet = new Set<string>();
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const v of discoveredVideos) {
+    if (deletedCloudRelSet.has(v.relPath)) continue;
+    activeRelSet.add(v.relPath);
+    const wr = writeStrmFile({
+      strmRoot: rootResolved,
+      baseUrl: params.baseUrl,
+      secret: params.secret,
+      relativeSegments: v.relSegments,
+      mediaFileName: v.item.name,
+      pickCode: v.item.pickCode,
+    });
+    if (wr.ok) {
+      if (wr.changed) createdOrUpdated += 1;
+      else skipped += 1;
+      nextManifest[v.relPath] = {
+        relPath: v.relPath,
+        fid: v.item.fid,
+        pickCode: v.item.pickCode,
+        fileName: v.item.name,
+        syncedAt: nowSec,
+      };
+    }
+  }
+
+  // Step C: Sync external subtitle files (.ass/.srt) alongside .strm (skip if already downloaded, cap 25/sync to stay gentle)
+  if (syncSubtitles && discoveredSubs.length > 0) {
+    let downloadedThisRun = 0;
+    for (const sub of discoveredSubs) {
+      if (downloadedThisRun >= 25) break;
+      try {
+        const subPath = resolveSafeSubtitlePath(rootResolved, sub.relSegments, sub.item.name);
+        if (fs.existsSync(subPath)) continue;
+        const link = await resolve115DirectUrlReal({
+          cookie: params.cookie,
+          pickCode: sub.item.pickCode,
+          cacheMin: 20,
+        });
+        if (!link.ok || !link.url) continue;
+        const resp = await fetch(link.url, {
+          headers: { 'User-Agent': UA_115 },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!resp.ok) continue;
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.length > 0 && buf.length <= 5 * 1024 * 1024) {
+          const parent = path.dirname(subPath);
+          if (!fs.existsSync(parent)) fs.mkdirSync(parent, { recursive: true });
+          fs.writeFileSync(subPath, buf);
+          syncedSubtitles += 1;
+          downloadedThisRun += 1;
+        }
+      } catch {
+        // Non-fatal subtitle sync error
+      }
+    }
+  }
+
+  // Step D: Prune orphan local .strm files whose cloud counterpart no longer exists
+  if (pruneOrphans) {
+    const localRels = listLocalStrmRelPaths(rootResolved);
+    for (const rel of localRels) {
+      if (!activeRelSet.has(rel)) {
+        const full = path.resolve(rootResolved, rel);
+        if (full.startsWith(rootResolved + path.sep)) {
+          try {
+            fs.unlinkSync(full);
+            prunedOrphans += 1;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    if (prunedOrphans > 0) {
+      pruneEmptyLocalDirs(rootResolved, rootResolved);
+    }
+  }
+
+  saveStrmManifest(rootResolved, nextManifest);
+
+  const extras: string[] = [];
+  if (prunedOrphans > 0) extras.push(`清理孤立死链 ${prunedOrphans} 个`);
+  if (syncedSubtitles > 0) extras.push(`同步外挂字幕 ${syncedSubtitles} 个`);
+  if (deletedCloudFiles > 0) extras.push(`同步移入 115 回收站 ${deletedCloudFiles} 个`);
+  const extraStr = extras.length > 0 ? `，${extras.join('，')}` : '';
 
   return {
     ok: true,
@@ -343,6 +649,10 @@ export async function sync115LibraryToStrmReal(params: {
     scannedVideos,
     createdOrUpdated,
     skipped,
-    msg: `STRM 同步完成：扫描 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，新增或更新 ${createdOrUpdated} 个 .strm，已有跳过 ${skipped} 个`,
+    prunedOrphans,
+    syncedSubtitles,
+    deletedCloudFiles,
+    circuitBroken,
+    msg: `STRM 同步完成：扫描 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，新增或更新 ${createdOrUpdated} 个，已有跳过 ${skipped} 个${extraStr}${safetyGuardMsg}`,
   };
 }

@@ -1,19 +1,25 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ChevronRight,
+  Copy,
   Database,
+  Download,
   Folder,
   KeyRound,
+  Lock,
   Play,
+  Plus,
   RefreshCw,
   Save,
   Send,
   Trash2,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
 import { apiRequest, formatRelative } from '../lib/api';
-import type { CloudDirItem, JobStatusItem, SafeConfig } from '../types/cloudsub';
+import type { CloudDirItem, DiagnosticCheckItem, JobStatusItem, SafeConfig } from '../types/cloudsub';
 import { CloudQrLoginPanel } from './CloudQrLoginPanel';
 
 interface SettingsViewProps {
@@ -47,6 +53,13 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
   const [runningJob, setRunningJob] = useState<string | null>(null);
   const [testingEmby, setTestingEmby] = useState(false);
   const [syncingStrm, setSyncingStrm] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [runningDiag, setRunningDiag] = useState(false);
+  const [diagItems, setDiagItems] = useState<DiagnosticCheckItem[] | null>(null);
+  const [generatedToken, setGeneratedToken] = useState<{ token: string; perm: 'ro' | 'rw' } | null>(null);
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   // Directory Picker Modal state (no ttd staging/repeat pickers)
   const [dirPicker, setDirPicker] = useState<{
@@ -125,6 +138,48 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
       onToast((err as Error).message, 'error');
     } finally {
       setClearingDemo(false);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setExportingBackup(true);
+    try {
+      const data = await apiRequest<Record<string, unknown>>('/api/system/backup');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cloudsub-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      onToast('已导出脱敏配置与订阅备份（不包含云盘 Cookie 与密钥）');
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setExportingBackup(false);
+    }
+  };
+
+  const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setRestoringBackup(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/system/backup/restore', {
+        method: 'POST',
+        body: JSON.stringify(parsed),
+      });
+      onToast(res.msg);
+      await onRefresh();
+    } catch (err) {
+      onToast(`恢复备份失败：${(err as Error).message}`, 'error');
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -270,6 +325,63 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
     }
   };
 
+  const handleRunDiagnostics = async () => {
+    setRunningDiag(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; items: DiagnosticCheckItem[] }>('/api/system/diagnostics');
+      setDiagItems(res.items || []);
+      const errs = (res.items || []).filter((x) => x.status === 'error').length;
+      onToast(errs === 0 ? '环境体检完成：已配置项均正常连通' : `环境体检完成：发现 ${errs} 项异常`, errs > 0 ? 'error' : 'info');
+    } catch (err) {
+      onToast(`体检请求失败：${(err as Error).message}`, 'error');
+    } finally {
+      setRunningDiag(false);
+    }
+  };
+
+  const handleGenerateToken = async (readonly: boolean) => {
+    setTokenBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; token: string; perm: 'ro' | 'rw' }>(
+        '/api/settings/ext_tokens/generate',
+        { method: 'POST', body: JSON.stringify({ readonly }) }
+      );
+      setGeneratedToken({ token: res.token, perm: res.perm });
+      onToast(`已生成随机${readonly ? '只读' : '读写'} Token，请及时复制保存`);
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
+  const handleClearTokens = async () => {
+    setTokenBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/settings/ext_tokens/clear', {
+        method: 'POST',
+        body: '{}',
+      });
+      setGeneratedToken(null);
+      onToast(res.msg);
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
+  const handleCopyToken = async (tk: string) => {
+    try {
+      await navigator.clipboard.writeText(tk);
+      onToast('已复制 Token 到剪贴板');
+    } catch {
+      onToast('复制失败，请手动选中复制', 'error');
+    }
+  };
+
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: 'cloud', label: '网盘与分类路径' },
     { id: 'match', label: '匹配与清洗' },
@@ -388,7 +500,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
               </div>
             </div>
 
-            <div className="grid gap-4 border-t border-slate-200 pt-6 sm:grid-cols-4 dark:border-slate-800">
+            <div className="grid gap-4 border-t border-slate-200 pt-6 sm:grid-cols-3 dark:border-slate-800">
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">自动转存与归档</span>
                 <select
@@ -404,6 +516,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">阿里暂存保留（小时）</span>
                 <input
                   type="number"
+                  min={1}
                   value={form.ali_temp_keep_hours}
                   onChange={(e) => setForm({ ...form, ali_temp_keep_hours: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
@@ -413,20 +526,42 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">115 暂存保留（天）</span>
                 <input
                   type="number"
+                  min={1}
                   value={form.clean_115_days}
                   onChange={(e) => setForm({ ...form, clean_115_days: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
                 />
               </label>
+            </div>
+
+            <div className="grid gap-4 border-t border-slate-200 pt-6 sm:grid-cols-3 dark:border-slate-800">
               <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">阿里保留（天）</span>
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">115 每日自动签到</span>
+                <select
+                  value={form.checkin_115_enable ? 'true' : 'false'}
+                  onChange={(e) => setForm({ ...form, checkin_115_enable: e.target.value === 'true' })}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="true">开启（后台每日定时自动打卡）</option>
+                  <option value="false">关闭（仅手动点击签到）</option>
+                </select>
+              </label>
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">每日签到时间（北京时间）</span>
                 <input
-                  type="number"
-                  value={form.clean_ali_days}
-                  onChange={(e) => setForm({ ...form, clean_ali_days: Number(e.target.value) })}
+                  type="time"
+                  value={form.checkin_115_at || '08:30'}
+                  onChange={(e) => setForm({ ...form, checkin_115_at: e.target.value })}
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
                 />
               </label>
+              <div className="flex flex-col justify-end pb-1 text-xs text-slate-500 dark:text-slate-400">
+                <span>
+                  {cfg.checkin_115_last_date
+                    ? `最近成功日期：${cfg.checkin_115_last_date}`
+                    : '使用非网页端通道登录后每日自动领取 115 积分'}
+                </span>
+              </div>
             </div>
 
             {/* Real Upstream Services (TMDB / PanSou) & Local SQLite Persistence */}
@@ -480,7 +615,32 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                     </code>
                   </span>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <input
+                    ref={backupInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleImportBackupFile}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={exportingBackup}
+                    onClick={handleExportBackup}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    {exportingBackup ? '导出中…' : '导出备份'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={restoringBackup}
+                    onClick={() => backupInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    {restoringBackup ? '恢复中…' : '导入恢复'}
+                  </button>
                   {!confirmClearDemo ? (
                     <button
                       type="button"
@@ -488,7 +648,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      清空示例数据（切纯净空库）
+                      清空示例数据
                     </button>
                   ) : (
                     <>
@@ -510,6 +670,72 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                     </>
                   )}
                 </div>
+              </div>
+
+              {/* One-Click Environment Diagnostics */}
+              <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      <Activity className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                      一键环境体检（连通性与凭据自检）
+                    </h4>
+                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      并行探测 115、阿里云盘、TMDB、PanSou、Emby、STRM 目录与企业微信配置状态。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={runningDiag}
+                    onClick={handleRunDiagnostics}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${runningDiag ? 'animate-spin' : ''}`} />
+                    {runningDiag ? '体检探测中…' : '立即体检'}
+                  </button>
+                </div>
+
+                {diagItems && (
+                  <div className="mt-3 divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+                    {diagItems.map((it) => {
+                      const badge =
+                        it.status === 'ok'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : it.status === 'error'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : it.status === 'warn'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-slate-400 dark:text-slate-500';
+                      const label =
+                        it.status === 'ok'
+                          ? '正常'
+                          : it.status === 'error'
+                            ? '异常'
+                            : it.status === 'warn'
+                              ? '提示'
+                              : '未配置';
+                      return (
+                        <div
+                          key={it.key}
+                          className="flex flex-col gap-1 px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <span className={`font-semibold ${badge}`}>[{label}]</span>
+                            <span className="font-medium text-slate-800 dark:text-slate-200">{it.label}</span>
+                          </div>
+                          <div className="flex items-center gap-2 text-slate-600 dark:text-slate-400">
+                            <span className="truncate max-w-md">{it.detail}</span>
+                            {it.latencyMs !== undefined && (
+                              <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
+                                {it.latencyMs}ms
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -568,6 +794,25 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
             </label>
+
+            <div className="border-t border-slate-200 pt-5 dark:border-slate-800">
+              <label className="block max-w-md space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  洗版自动清理低画质旧版（同季同集去重）
+                </span>
+                <select
+                  value={form.upgrade_delete_old ? 'true' : 'false'}
+                  onChange={(e) => setForm({ ...form, upgrade_delete_old: e.target.value === 'true' })}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="false">关闭（保留旧画质与新画质并存）</option>
+                  <option value="true">开启（归档高画质后将同集旧版移入 115 回收站）</option>
+                </select>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  开启后，同一目录出现相同集号（如 S01E05 的 1080P 与 4K REMUX）时自动保留高规格版本，低画质旧文件移入 115 回收站可找回。
+                </span>
+              </label>
+            </div>
           </div>
         )}
 
@@ -705,7 +950,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                 </button>
               </div>
 
-              <div className="grid gap-4 sm:grid-cols-3">
+              <div className="grid gap-4 sm:grid-cols-4">
                 <label className="space-y-1.5">
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">自动生成 .strm 文件</span>
                   <select
@@ -744,6 +989,17 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
                   />
                 </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">定时全量同步间隔（小时）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={form.job_strm_sync_hours ?? 6}
+                    onChange={(e) => setForm({ ...form, job_strm_sync_hours: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
@@ -771,6 +1027,58 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                 </label>
               </div>
 
+              <div className="grid gap-4 sm:grid-cols-3">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    清理云盘已删的孤立 STRM
+                  </span>
+                  <select
+                    value={form.strm_prune_orphans !== false ? 'true' : 'false'}
+                    onChange={(e) => setForm({ ...form, strm_prune_orphans: e.target.value === 'true' })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="true">开启（云盘删文件时同步清理无效 .strm）</option>
+                    <option value="false">关闭（仅新增不删本地 .strm）</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    同步外挂字幕（.ass / .srt）
+                  </span>
+                  <select
+                    value={form.strm_sync_subtitles !== false ? 'true' : 'false'}
+                    onChange={(e) => setForm({ ...form, strm_sync_subtitles: e.target.value === 'true' })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="true">开启（归档与同步时一并落盘小体积字幕）</option>
+                    <option value="false">关闭（仅生成 .strm）</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    删除本地 STRM 同步删除云盘文件
+                  </span>
+                  <select
+                    value={form.strm_delete_cloud_on_missing ? 'true' : 'false'}
+                    onChange={(e) =>
+                      setForm({ ...form, strm_delete_cloud_on_missing: e.target.value === 'true' })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="false">关闭（删除本地 STRM 后下次同步自动补回·默认）</option>
+                    <option value="true">开启（同步将对应 115 文件移入回收站）</option>
+                  </select>
+                </label>
+              </div>
+
+              {form.strm_delete_cloud_on_missing && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                  已开启「删本地 STRM 同步删云盘」：删除文件会移入 <strong>115 回收站</strong>（可找回），且内置目录锚点与批量误删熔断保护（单次缺失超过 20 个或 30% 时自动中止，防止挂载盘掉线误删）。
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
                 <span>
                   当前已生成 STRM 文件：
@@ -795,7 +1103,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                   内置巡检与定时任务
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  覆盖总巡检、Emby 媒体库定时读取、跳过错漏、空目录清理、统筹对账、每日日报与 AI 归纳。
+                  覆盖总巡检、Emby 媒体库定时读取、115 每日自动签到、跳过错漏、空目录与过期暂存清理、STRM 全量同步与 AI 归纳。
                 </p>
               </div>
               <span className="font-mono text-xs text-emerald-600 dark:text-emerald-400">
@@ -964,16 +1272,68 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                   对外集成 API（v1）与权限隔离
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                  当前服务端已加载 <span className="font-mono font-semibold tabular-nums">{cfg.ext_token_count}</span> 个对外 Token。
+                  当前服务端已加载 <span className="font-mono font-semibold tabular-nums">{cfg.ext_token_count}</span> 个对外 Token
+                  {cfg.ext_token_count === 0 ? '（未配置时对外接口默认关闭，保障公网安全）' : ''}。
                   使用 <code className="font-mono">ro_</code> 前缀的 Token 仅允许只读查询，写接口{' '}
                   <code className="font-mono">POST /api/ext/transfer</code> 会直接触发转存、规范改名、分类归档与 Emby 刷新。
                 </p>
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={tokenBusy}
+                onClick={() => handleGenerateToken(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                生成随机读写 Token (cs_)
+              </button>
+              <button
+                type="button"
+                disabled={tokenBusy}
+                onClick={() => handleGenerateToken(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                生成随机只读 Token (ro_)
+              </button>
+              {cfg.ext_token_count > 0 && (
+                <button
+                  type="button"
+                  disabled={tokenBusy}
+                  onClick={handleClearTokens}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  清空全部 Token
+                </button>
+              )}
+            </div>
+
+            {generatedToken && (
+              <div className="flex flex-col gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 p-3.5 text-xs text-emerald-900 sm:flex-row sm:items-center sm:justify-between dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
+                <div className="min-w-0 space-y-1">
+                  <div className="font-semibold">
+                    新生成的{generatedToken.perm === 'ro' ? '只读' : '读写'} Token（仅此次显示，关闭后不可再次查看）：
+                  </div>
+                  <div className="font-mono text-xs break-all select-all">{generatedToken.token}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleCopyToken(generatedToken.token)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-50 whitespace-nowrap shrink-0 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  复制 Token
+                </button>
+              </div>
+            )}
+
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                重置对外 API Token 列表（逗号分隔，留空保持当前配置不变）
+                手动覆盖对外 API Token 列表（逗号分隔，留空保持当前配置不变）
               </span>
               <input
                 type="password"
@@ -989,6 +1349,28 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
               <div className="mt-1.5 break-all">
                 curl -X POST -H &quot;X-CloudSub-Token: &lt;YOUR_RW_TOKEN&gt;&quot; -H &quot;Content-Type: application/json&quot; -d
                 &#39;&#123;&quot;url&quot;:&quot;https://115cdn.com/s/xxxx&quot;,&quot;sub_id&quot;:1&#125;&#39; /api/ext/transfer
+              </div>
+            </div>
+
+            <div className="flex items-start gap-3 border-t border-slate-200 pt-5 dark:border-slate-800">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
+              <div className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  Web 管理面板密码保护：
+                  <span
+                    className={`ml-1.5 font-mono ${
+                      cfg.web_auth_enabled
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {cfg.web_auth_enabled ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <p className="mt-1">
+                  公网反代部署时，在环境变量或 <code className="font-mono">.env</code> 中设置{' '}
+                  <code className="font-mono">CLOUDSUB_WEB_PASSWORD</code> 并重启即可开启面板密码登录（不影响 Emby STRM 302 播放与 <code className="font-mono">/api/ext/*</code> Token 接口）。
+                </p>
               </div>
             </div>
           </div>

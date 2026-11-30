@@ -21,3 +21,7 @@ services:
       # STRM output is stored in /data/strm (mount ./data/strm into Emby library)
       # - CLOUDSUB_STRM_DIR=/data/strm
       # - CLOUDSUB_STRM_BASE_URL=http://192.168.1.10:3000
+      # Optional: enable Web UI password protection for reverse-proxy / WAN access
+      # - CLOUDSUB_WEB_PASSWORD=
+      # Optional: enable /api/ext/* external API tokens (disabled by default when empty)
+      # - CLOUDSUB_EXT_TOKENS=

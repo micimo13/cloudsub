@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type {
   ArchiveLedgerEntry,
   AuditFinding,
   CategoryDirConfig,
   CloudDirItem,
+  DiagnosticCheckItem,
+  DiscoveredSeriesCandidate,
   FoundRecord,
   IngestedItem,
   JobStatusItem,
@@ -22,20 +25,35 @@ import type {
 } from '../types/cloudsub.ts';
 import { CloudSubDatabase } from './db.ts';
 import {
-  cloud115OfflineAddReal,
+  archive115StagingReal,
+  callLlmReal,
+  checkEmbyConnectionReal,
+  checkin115Real,
+  clean115ExpiredStagingReal,
+  cleanAliTempDirReal,
   fetchEmbyLibraryReal,
   fetchTmdbDetail,
+  get115RateLimitState,
+  list115FilesReal,
+  merge115DuplicateFoldersReal,
   receiveAndArchive115Real,
+  refreshAliTokenReal,
   searchPanSouReal,
+  searchTmdb,
   sendWecomTextReal,
+  set115AlertHook,
   triggerEmbyRefreshReal,
+  validateServiceUrl,
 } from './drivers.ts';
 import {
   classifyMediaCategory,
+  evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
   inferSmartRegion,
+  normalizeText,
   parseWordsReplaceText,
 } from './matcher.ts';
+import { aliShareRapidTransferTo115Real } from './rapid115.ts';
 import { countStrmFiles, sync115LibraryToStrmReal } from './strm.ts';
 
 interface InternalSecrets {
@@ -74,6 +92,10 @@ export interface InternalConfig {
   strm_base_url: string;
   strm_redirect_mode: '302' | 'proxy';
   strm_cache_min: number;
+  strm_prune_orphans: boolean;
+  strm_sync_subtitles: boolean;
+  strm_delete_cloud_on_missing: boolean;
+  upgrade_delete_old: boolean;
   tmdb_base: string;
   pansou_url: string;
   exclude_words: string;
@@ -91,11 +113,17 @@ export interface InternalConfig {
   job_audit_min: number;
   job_clean_empty_min: number;
   job_emby_sync_min: number;
+  job_strm_sync_hours: number;
   job_daily_at: string;
+  daily_report_last_date: string;
   job_ai_review_min: number;
   job_lookback_min: number;
   p115_login_app: string;
   p115_uid_masked: string;
+  checkin_115_enable: boolean;
+  checkin_115_at: string;
+  checkin_115_last_date: string;
+  checkin_115_last_msg: string;
   ali_auth_circuit_open: boolean;
 }
 
@@ -215,7 +243,7 @@ export class CloudSubStore {
       wecom_secret: process.env.WECOM_SECRET || '',
       cookie115: '',
       ali_refresh_token: '',
-      ext_tokens: envExtTokens.length > 0 ? envExtTokens : ['ro_cloudsub_demo_readonly', 'cs_cloudsub_demo_rw'],
+      ext_tokens: envExtTokens,
       strm_secret: process.env.CLOUDSUB_STRM_SECRET || crypto.randomBytes(24).toString('hex'),
     };
 
@@ -251,6 +279,10 @@ export class CloudSubStore {
       strm_base_url: process.env.CLOUDSUB_STRM_BASE_URL || `http://127.0.0.1:${process.env.PORT || 3000}`,
       strm_redirect_mode: '302',
       strm_cache_min: 50,
+      strm_prune_orphans: true,
+      strm_sync_subtitles: true,
+      strm_delete_cloud_on_missing: false,
+      upgrade_delete_old: false,
       tmdb_base: process.env.TMDB_BASE || 'https://api.themoviedb.org/3',
       pansou_url: process.env.PANSOU_URL || '',
       exclude_words: '抢先版,解说,花絮,预告,合集广告',
@@ -268,11 +300,17 @@ export class CloudSubStore {
       job_audit_min: 180,
       job_clean_empty_min: 60,
       job_emby_sync_min: 30,
+      job_strm_sync_hours: 6,
       job_daily_at: '09:00',
+      daily_report_last_date: '',
       job_ai_review_min: 180,
       job_lookback_min: 35,
       p115_login_app: '',
       p115_uid_masked: '',
+      checkin_115_enable: true,
+      checkin_115_at: '08:30',
+      checkin_115_last_date: '',
+      checkin_115_last_msg: '',
       ali_auth_circuit_open: false,
     };
 
@@ -1092,13 +1130,13 @@ export class CloudSubStore {
         last_summary: '已清理 2 个归档后残留的 115 空目录及过期阿里秒传暂存',
       },
       {
-        key: 'audit',
-        name: '统筹对账分析',
-        interval_label: '每 180 分钟',
+        key: 'strm_sync',
+        name: 'STRM 全量对账同步',
+        interval_label: '每 6 小时',
         enabled: true,
         last_run_at: t - 5400,
         last_status: 'ok',
-        last_summary: '转存记录与 Emby 实时片库核验完毕，无漏归档或未入库文件',
+        last_summary: '定期全量对账 115 媒体库与本地 STRM/外挂字幕，并清理云盘已删的孤立条目',
       },
       {
         key: 'daily',
@@ -1108,6 +1146,15 @@ export class CloudSubStore {
         last_run_at: t - 18000,
         last_status: 'ok',
         last_summary: '昨日完成 4 次自动归档并触发 Emby 刷新，已推送汇总',
+      },
+      {
+        key: 'checkin_115',
+        name: '115 每日自动签到',
+        interval_label: '每日 08:30',
+        enabled: true,
+        last_run_at: 0,
+        last_status: 'ok',
+        last_summary: '尚未执行签到（登录非网页端 115 后自动每日打卡）',
       },
       {
         key: 'ai',
@@ -1255,12 +1302,38 @@ export class CloudSubStore {
       }
       if (snap.secrets) {
         this.secrets = { ...this.secrets, ...(snap.secrets as Partial<InternalSecrets>) };
+        // Auto-strip legacy hardcoded demo external tokens if persisted from an older build
+        const legacyDemo = new Set(['ro_cloudsub_demo_readonly', 'cs_cloudsub_demo_rw']);
+        if (
+          Array.isArray(this.secrets.ext_tokens) &&
+          this.secrets.ext_tokens.length > 0 &&
+          this.secrets.ext_tokens.every((tk) => legacyDemo.has(tk))
+        ) {
+          this.secrets.ext_tokens = envExtTokens;
+        }
       }
       if (typeof snap.wordsReplaceText === 'string') {
         this.wordsReplaceText = snap.wordsReplaceText;
       }
       if (Array.isArray(snap.jobs) && snap.jobs.length > 0) {
-        this.jobs = snap.jobs;
+        const defaultJobs = this.jobs;
+        // Remove retired dummy 'audit' job and ensure all current jobs exist
+        this.jobs = snap.jobs.filter((j) => j.key !== 'audit');
+        for (const dj of defaultJobs) {
+          if (!this.jobs.some((j) => j.key === dj.key)) {
+            this.jobs.push(dj);
+          }
+        }
+      }
+      const checkinJob = this.jobs.find((j) => j.key === 'checkin_115');
+      if (checkinJob) {
+        checkinJob.enabled = Boolean(this.cfg.checkin_115_enable);
+        checkinJob.interval_label = `每日 ${this.cfg.checkin_115_at || '08:30'}`;
+      }
+      const strmJob = this.jobs.find((j) => j.key === 'strm_sync');
+      if (strmJob) {
+        strmJob.enabled = Boolean(this.cfg.strm_enable);
+        strmJob.interval_label = `每 ${Math.max(1, this.cfg.job_strm_sync_hours || 6)} 小时`;
       }
       this.subs = (snap.subs || []).map((s) => {
         const display = (s.official || s.title || '').trim() || `TMDB #${s.tmdb_id}`;
@@ -1298,6 +1371,28 @@ export class CloudSubStore {
       this.persist();
       this.db.markInitialized();
     }
+
+    // Register 115 cookie-expiry / risk-backoff alert hook (throttled to once per 6h per alert kind)
+    const alertCooldown = new Map<string, number>();
+    set115AlertHook((kind, detail) => {
+      this.addLog('WARN', kind === 'cookie_expired' ? '115凭据告警' : '115风控保护', detail);
+      const nowMs = Date.now();
+      const lastSent = alertCooldown.get(kind) || 0;
+      if (nowMs - lastSent < 6 * 3600 * 1000) return;
+      alertCooldown.set(kind, nowMs);
+      if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
+        void sendWecomTextReal({
+          corpid: this.cfg.wecom_corpid,
+          secret: this.secrets.wecom_secret,
+          agentid: this.cfg.wecom_agentid,
+          touser: this.cfg.wecom_touser,
+          proxy: this.cfg.wecom_proxy,
+          title: kind === 'cookie_expired' ? '【告警】115 Cookie 已过期' : '【告警】115 触发风控限流退避',
+          text: `${detail}\n建议检查 115 登录状态或适当放宽轮询频率。`,
+        });
+      }
+      this.persist();
+    });
   }
 
   private syncSequenceCounters(): void {
@@ -1396,6 +1491,7 @@ export class CloudSubStore {
       ext_token_count: this.secrets.ext_tokens.length,
       db_path: this.db.dbPath,
       strm_count: countStrmFiles(this.cfg.strm_dir),
+      web_auth_enabled: Boolean((process.env.CLOUDSUB_WEB_PASSWORD || '').trim()),
     };
   }
 
@@ -1412,6 +1508,25 @@ export class CloudSubStore {
       }
     }
     return { ok: false, error: 'Token 无效' };
+  }
+
+  generateExtToken(readonly: boolean): { token: string; perm: 'ro' | 'rw'; total: number } {
+    const prefix = readonly ? 'ro' : 'cs';
+    const token = `${prefix}_${crypto.randomBytes(20).toString('hex')}`;
+    this.secrets.ext_tokens = [...this.secrets.ext_tokens, token];
+    this.addLog(
+      'INFO',
+      '对外API令牌',
+      `已生成新的${readonly ? '只读 (ro_)' : '读写 (cs_)'}外部访问 Token（当前共 ${this.secrets.ext_tokens.length} 个）`
+    );
+    this.persist();
+    return { token, perm: readonly ? 'ro' : 'rw', total: this.secrets.ext_tokens.length };
+  }
+
+  clearExtTokens(): void {
+    this.secrets.ext_tokens = [];
+    this.addLog('INFO', '对外API令牌', '已清空全部对外 API Token，外部 /api/ext/* 接口已禁用');
+    this.persist();
   }
 
   getPanSouCandidates(kw: string): PanSouItem[] {
@@ -1557,8 +1672,9 @@ export class CloudSubStore {
   }
 
   /**
-   * Automatically enriches a subscription's genres/region from TMDB detail API
-   * when genres are generic/empty or region is '其他' (fixes Donghua falling into 剧集/其他剧集).
+   * Automatically enriches a subscription's genres/region/season_map from TMDB detail API
+   * when genres are generic/empty, region is '其他', or a TV show lacks its per-season episode map
+   * (used for mapping absolute episode numbers like One Piece E1100 -> S21E14).
    */
   async enrichSubscriptionMetadata(sub: Subscription): Promise<void> {
     const needsGenres =
@@ -1566,7 +1682,9 @@ export class CloudSubStore {
       sub.genres.length === 0 ||
       sub.genres.every((g) => g === '剧集' || g === '电影' || g === '剧情');
     const needsRegion = !sub.region || sub.region === '其他';
-    if (!needsGenres && !needsRegion) return;
+    const needsSeasonMap = sub.media_type === 'tv' && (!Array.isArray(sub.season_map) || sub.season_map.length === 0);
+    const needsStatus = sub.media_type === 'tv' && !sub.tmdb_status;
+    if (!needsGenres && !needsRegion && !needsSeasonMap && !needsStatus) return;
 
     if (this.secrets.tmdb_api_key.trim() && sub.tmdb_id > 0 && sub.tmdb_id < 700000) {
       const detail = await fetchTmdbDetail({
@@ -1586,6 +1704,12 @@ export class CloudSubStore {
           sub.total_eps = detail.item.episodes;
           sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
         }
+        if (detail.item.season_map && detail.item.season_map.length > 0) {
+          sub.season_map = detail.item.season_map;
+        }
+        if (detail.item.tmdb_status) {
+          sub.tmdb_status = detail.item.tmdb_status;
+        }
         if (!sub.poster && detail.item.poster) {
           sub.poster = detail.item.poster;
         }
@@ -1603,6 +1727,178 @@ export class CloudSubStore {
       overview: sub.overview,
     });
     this.persist();
+  }
+
+  /**
+   * Returns true if a TV subscription is still airing/ongoing according to TMDB status.
+   * Ongoing shows must stay `active` even when `missing_eps === 0` so future episodes are tracked.
+   */
+  isOngoingSeries(sub: Subscription): boolean {
+    if (sub.media_type !== 'tv') return false;
+    const st = (sub.tmdb_status || '').trim().toLowerCase();
+    return st === 'returning series' || st === 'in production' || st === 'planned';
+  }
+
+  /**
+   * Applies completion & `done_action` policy when a subscription reaches `missing_eps === 0`.
+   */
+  applyCompletionPolicy(sub: Subscription): { removed: boolean } {
+    if (sub.missing_eps > 0) {
+      if (sub.status === 'active') {
+        sub.state = 'tracking';
+        sub.state_detail = `追更中 · 缺 ${sub.missing_eps} 集`;
+      }
+      return { removed: false };
+    }
+
+    if (this.isOngoingSeries(sub)) {
+      if (sub.status !== 'paused') {
+        sub.status = 'active';
+        sub.state = 'tracking';
+        sub.state_detail = `连载中 · 已追平 (${sub.have_eps}/${sub.total_eps})`;
+      }
+      return { removed: false };
+    }
+
+    sub.state = 'complete';
+    if (sub.status !== 'active') {
+      sub.state_detail =
+        sub.media_type === 'movie'
+          ? '已入库 · 电影齐集'
+          : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+      return { removed: false };
+    }
+
+    if (this.cfg.done_action === 'remove') {
+      const idx = this.subs.findIndex((s) => s.id === sub.id);
+      if (idx >= 0) {
+        this.subs.splice(idx, 1);
+        this.addLog(
+          'INFO',
+          '完结自动移除',
+          `《${sub.official || sub.title}》已完结齐集（${sub.have_eps}/${sub.total_eps}），按策略自动移出订阅列表`
+        );
+        return { removed: true };
+      }
+    } else if (this.cfg.done_action === 'stop') {
+      sub.status = 'paused';
+      sub.state_detail = '已完结 · 停止轮询';
+    } else {
+      sub.status = 'done';
+      sub.state_detail =
+        sub.media_type === 'movie'
+          ? '已入库 · 长周期洗版'
+          : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+    }
+    return { removed: false };
+  }
+
+  /**
+   * Registers newly discovered companion/franchise/theatrical series found inside a share
+   * into the Pending queue (sub_id: null) with optional TMDB lookup + WeCom prompt.
+   */
+  async handleDiscoveredCompanionSeries(discovered: DiscoveredSeriesCandidate[]): Promise<number> {
+    if (!discovered.length) return 0;
+    let added = 0;
+
+    for (const cand of discovered) {
+      const normClean = normalizeText(cand.cleanedTitle);
+      if (!normClean) continue;
+
+      // Skip if already subscribed or already waiting in pending queue
+      const alreadySub = this.subs.some(
+        (s) =>
+          normalizeText(s.official || s.title) === normClean ||
+          normalizeText(s.alias).includes(normClean)
+      );
+      if (alreadySub) continue;
+
+      const alreadyPending = this.pending.some(
+        (p) =>
+          p.state === 'wait' &&
+          (normalizeText(p.title) === normClean ||
+            (p.sub_id === null && p.note.includes(cand.rawFolderName)))
+      );
+      if (alreadyPending) continue;
+
+      let resolvedTitle = cand.cleanedTitle;
+      let resolvedYear = '';
+      let resolvedPoster = '';
+      let resolvedTmdbId: number | undefined;
+      let resolvedMediaType = cand.mediaTypeGuess;
+
+      if (this.secrets.tmdb_api_key.trim()) {
+        const searchKind = cand.mediaTypeGuess === 'movie' ? 'movie' : 'multi';
+        let sr = await searchTmdb({
+          base: this.cfg.tmdb_base,
+          apiKey: this.secrets.tmdb_api_key,
+          kw: cand.cleanedTitle,
+          kind: searchKind,
+        });
+        if ((!sr.ok || sr.items.length === 0) && searchKind !== 'multi') {
+          sr = await searchTmdb({
+            base: this.cfg.tmdb_base,
+            apiKey: this.secrets.tmdb_api_key,
+            kw: cand.cleanedTitle,
+            kind: 'multi',
+          });
+        }
+        if (sr.ok && sr.items.length > 0) {
+          const hit = sr.items[0];
+          resolvedTitle = hit.title;
+          resolvedYear = hit.year;
+          resolvedPoster = hit.poster;
+          resolvedTmdbId = hit.tmdb_id;
+          resolvedMediaType = hit.media_type;
+        }
+      }
+
+      const item: PendingItem = {
+        id: ++this.nextPendingId,
+        sub_id: null,
+        tmdb_id: resolvedTmdbId,
+        media_type: resolvedMediaType,
+        title: resolvedTitle,
+        year: resolvedYear,
+        poster: resolvedPoster,
+        cloud: cand.cloud,
+        url: cand.shareUrl,
+        pw: cand.sharePw,
+        note: `【同系列发现】${cand.rawFolderName}（共 ${cand.fileCount} 个视频，来自《${cand.sourceSubTitle}》分享包）`,
+        score: 0.88,
+        reason: cand.relationReason,
+        ai_verdict: cand.fromStaging
+          ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
+          : '来自阿里云盘同分享包，确认后可新增订阅并秒传入库',
+        state: 'wait',
+        from_staging: cand.fromStaging,
+        source_sub_title: cand.sourceSubTitle,
+        created_at: nowSec(),
+      };
+      this.pending.unshift(item);
+      added += 1;
+
+      this.addLog(
+        'INFO',
+        '发现同系列剧',
+        `在《${cand.sourceSubTitle}》资源包中发现未订阅的同系列/剧场版「${cand.rawFolderName}」→ 识别为《${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}》，已加入待确认队列`
+      );
+
+      if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
+        await sendWecomTextReal({
+          corpid: this.cfg.wecom_corpid,
+          secret: this.secrets.wecom_secret,
+          agentid: this.cfg.wecom_agentid,
+          touser: this.cfg.wecom_touser,
+          proxy: this.cfg.wecom_proxy,
+          title: `发现同系列作品：是否添加订阅《${resolvedTitle}》？`,
+          text: `${cand.relationReason}\n${cand.fromStaging ? '文件已安全保留在 115 暂存区，请前往面板「待确认」一键添加订阅并归档，或选择忽略。' : '请前往面板「待确认」决定是否添加订阅。'}`,
+        });
+      }
+    }
+
+    if (added > 0) this.persist();
+    return added;
   }
 
   /**
@@ -1649,6 +1945,7 @@ export class CloudSubStore {
       libraryRootPath: this.cfg.library_root_path,
       categoryDirs: this.cfg.category_dirs,
       note: params.note,
+      seasonMap: sub?.season_map,
       customReplaceRules: parsedRules.rows,
     });
 
@@ -1677,19 +1974,18 @@ export class CloudSubStore {
     };
     this.found.unshift(rec);
 
-    // Update subscription episode coverage
-    if (sub && sub.missing_eps > 0) {
-      sub.have_eps = Math.min(sub.total_eps, sub.have_eps + 1);
-      sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
-      if (evalRes.is_special) sub.special_eps += 1;
-      if (sub.missing_eps === 0) {
-        sub.status = 'done';
-        sub.state = 'complete';
-        sub.state_detail = `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
-      } else {
-        sub.state_detail = `追更中 · 缺 ${sub.missing_eps} 集`;
+    // Update subscription episode coverage & apply TMDB ongoing / done_action policy
+    if (sub) {
+      if (sub.missing_eps > 0) {
+        sub.have_eps = Math.min(sub.total_eps, sub.have_eps + 1);
+        sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
       }
+      if (evalRes.is_special) sub.special_eps += 1;
+      sub.skip_rounds = 0;
+      sub.miss_rounds = 0;
       sub.last_poll_at = t;
+      this.suspects = this.suspects.filter((sp) => sp.sub_id !== sub.id);
+      this.applyCompletionPolicy(sub);
     }
 
     // Record in Archive Ledger
@@ -1823,6 +2119,8 @@ export class CloudSubStore {
     });
     const tmdbId = params.tmdbId || sub?.tmdb_id || 0;
 
+    const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+
     // If real 115 cookie is present, execute real 115 API transfer/rename/archive + STRM!
     if (this.secrets.cookie115.trim()) {
       if (params.cloud === '115') {
@@ -1832,6 +2130,7 @@ export class CloudSubStore {
           sharePw: params.pw,
           stagingCid: this.cfg.cdir_cid || '0',
           libraryRootCid: this.cfg.library_root_cid || '0',
+          sourceSubId: sub?.id || params.subId,
           title: params.subTitle,
           year,
           tmdbId,
@@ -1841,7 +2140,11 @@ export class CloudSubStore {
           categoryOverride: sub?.category_override,
           alias: sub?.alias,
           overview: sub?.overview || rank?.overview,
+          seasonMap: sub?.season_map,
+          allSubs: this.subs,
+          customReplaceRules: customRules,
           categoryDirs: this.cfg.category_dirs,
+          upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
           strmConfig: {
             enable: this.cfg.strm_enable,
             dir: this.cfg.strm_dir,
@@ -1855,18 +2158,62 @@ export class CloudSubStore {
           return { ok: false, msg: realRes.msg };
         }
         this.addLog('INFO', '115真实转存', `[${params.subTitle}] ${realRes.msg}`);
-      } else {
-        const offline = await cloud115OfflineAddReal(
-          this.secrets.cookie115,
-          params.url,
-          this.cfg.cdir_cid || '0'
-        );
-        if (!offline.ok) {
-          this.addLog('WARN', '阿里→115离线接力失败', `[${params.subTitle}] ${offline.msg}`);
-          this.persist();
-          return { ok: false, msg: offline.msg };
+        if (realRes.discoveredSeries && realRes.discoveredSeries.length > 0) {
+          await this.handleDiscoveredCompanionSeries(realRes.discoveredSeries);
         }
-        this.addLog('INFO', '阿里→115接力', `[${params.subTitle}] ${offline.msg}`);
+      } else {
+        if (this.cfg.ali_auth_circuit_open) {
+          const msg = '阿里云盘认证熔断已触发，请先在「网盘与分类路径」重新扫码登录或点击重连阿里云盘';
+          this.addLog('WARN', '阿里→115秒传拦截', `[${params.subTitle}] ${msg}`);
+          this.persist();
+          return { ok: false, msg };
+        }
+        const rapid = await aliShareRapidTransferTo115Real({
+          cookie115: this.secrets.cookie115,
+          aliRefreshToken: this.secrets.ali_refresh_token,
+          onRotatedAliToken: (newRt) => {
+            this.secrets.ali_refresh_token = newRt;
+            this.persist();
+          },
+          onAliFatalAuth: () => {
+            this.cfg.ali_auth_circuit_open = true;
+            this.persist();
+          },
+          aliParentId: this.cfg.ali_parent_id || 'root',
+          shareUrl: params.url,
+          sharePw: params.pw,
+          libraryRootCid: this.cfg.library_root_cid || '0',
+          sourceSubId: sub?.id || params.subId,
+          title: params.subTitle,
+          year,
+          tmdbId,
+          mediaType,
+          genres,
+          region,
+          categoryOverride: sub?.category_override,
+          alias: sub?.alias,
+          overview: sub?.overview || rank?.overview,
+          seasonMap: sub?.season_map,
+          allSubs: this.subs,
+          customReplaceRules: customRules,
+          categoryDirs: this.cfg.category_dirs,
+          upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+          strmConfig: {
+            enable: this.cfg.strm_enable,
+            dir: this.cfg.strm_dir,
+            baseUrl: this.cfg.strm_base_url,
+            secret: this.secrets.strm_secret,
+          },
+        });
+        if (!rapid.ok) {
+          this.addLog('WARN', '阿里→115秒传失败', `[${params.subTitle}] ${rapid.msg}`);
+          this.persist();
+          return { ok: false, msg: rapid.msg };
+        }
+        this.addLog('INFO', '阿里→115秒传', `[${params.subTitle}] ${rapid.msg}`);
+        if (rapid.discoveredSeries && rapid.discoveredSeries.length > 0) {
+          await this.handleDiscoveredCompanionSeries(rapid.discoveredSeries);
+        }
       }
     }
 
@@ -1905,6 +2252,10 @@ export class CloudSubStore {
     scannedVideos: number;
     createdOrUpdated: number;
     skipped: number;
+    prunedOrphans: number;
+    syncedSubtitles: number;
+    deletedCloudFiles: number;
+    circuitBroken?: boolean;
     strmCount: number;
     msg: string;
   }> {
@@ -1914,9 +2265,18 @@ export class CloudSubStore {
       strmRoot: this.cfg.strm_dir,
       baseUrl: this.cfg.strm_base_url,
       secret: this.secrets.strm_secret,
+      pruneOrphans: this.cfg.strm_prune_orphans !== false,
+      syncSubtitles: this.cfg.strm_sync_subtitles !== false,
+      deleteCloudOnMissing: Boolean(this.cfg.strm_delete_cloud_on_missing),
     });
-    this.addLog(res.ok ? 'INFO' : 'WARN', 'STRM同步', res.msg);
-    if (res.ok && res.createdOrUpdated > 0 && this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
+    this.addLog(res.ok && !res.circuitBroken ? 'INFO' : 'WARN', 'STRM同步', res.msg);
+    if (
+      res.ok &&
+      (res.createdOrUpdated > 0 || res.prunedOrphans > 0 || res.deletedCloudFiles > 0) &&
+      this.cfg.emby_auto_refresh &&
+      this.cfg.emby_url &&
+      this.secrets.emby_api_key
+    ) {
       await triggerEmbyRefreshReal({
         embyUrl: this.cfg.emby_url,
         apiKey: this.secrets.emby_api_key,
@@ -1938,7 +2298,8 @@ export class CloudSubStore {
       if (real.ok) {
         this.library = real.items;
         const t = nowSec();
-        for (const sub of this.subs) {
+        const subsSnapshot = this.subs.slice();
+        for (const sub of subsSnapshot) {
           const lib =
             this.library.find((l) => l.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
             this.library.find((l) => l.title.toLowerCase() === (sub.official || sub.title).toLowerCase());
@@ -1946,9 +2307,7 @@ export class CloudSubStore {
             sub.have_eps = lib.have_eps;
             sub.missing_eps = Math.max(0, sub.total_eps - lib.have_eps);
             sub.special_eps = lib.special_eps;
-            sub.state_detail =
-              sub.missing_eps === 0 ? `已齐 ${sub.have_eps}/${sub.total_eps} 集` : `追更中 · 缺 ${sub.missing_eps} 集`;
-            if (sub.missing_eps === 0 && sub.status === 'active') sub.status = 'done';
+            this.applyCompletionPolicy(sub);
             lib.updated_at = t;
           }
         }
@@ -1996,10 +2355,61 @@ export class CloudSubStore {
 
     const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
     const seenUrls = new Set(this.found.map((f) => f.url));
-    let transferred = 0;
-    let queuedPending = 0;
 
-    for (const cand of ps.items) {
+    // Merge primary PanSou results + Alias fallback search when primary yields 0 usable unseen items
+    const mergedItems: PanSouItem[] = [...ps.items];
+    let aliasUsed = '';
+    const primaryUsableCount = mergedItems.filter(
+      (c) => c.valid !== 'dead' && !seenUrls.has(c.url)
+    ).length;
+    if (primaryUsableCount === 0 && sub.alias.trim()) {
+      const firstAlias = sub.alias
+        .split(/[,，/|｜]/)
+        .map((a) => a.trim())
+        .find((a) => a.length >= 2 && a.toLowerCase() !== displayTitle.toLowerCase());
+      if (firstAlias) {
+        const aliasPs = await searchPanSouReal({
+          pansouUrl: this.cfg.pansou_url,
+          kw: firstAlias,
+          checkLinks: true,
+        });
+        if (aliasPs.ok && aliasPs.items.length > 0) {
+          aliasUsed = firstAlias;
+          const existingUrlSet = new Set(mergedItems.map((m) => m.url));
+          for (const item of aliasPs.items) {
+            if (!existingUrlSet.has(item.url)) {
+              existingUrlSet.add(item.url);
+              mergedItems.push(item);
+            }
+          }
+        }
+      }
+    }
+
+    // Match existing Emby library entry for episode dedup & quality upgrade (洗版) checks
+    const existingLib =
+      this.library.find((l) => l.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
+      this.library.find((l) => l.title.trim().toLowerCase() === displayTitle.toLowerCase());
+    const effectiveHaveEps = existingLib ? Math.max(sub.have_eps, existingLib.have_eps) : sub.have_eps;
+    const effectiveMissingEps =
+      sub.total_eps > 0 ? Math.max(0, sub.total_eps - effectiveHaveEps) : sub.missing_eps;
+
+    interface RankedCandidate {
+      cand: PanSouItem;
+      evalRes: ReturnType<typeof evaluateMatchAndNaming>;
+      priorityScore: number;
+      isUpgrade: boolean;
+    }
+
+    const autoCandidates: RankedCandidate[] = [];
+    const pendingCandidates: RankedCandidate[] = [];
+    let skippedByLib = 0;
+    let skippedByRuleCount = 0;
+    let lastRuleSkipNote = '';
+    let lastRuleSkipReason = '';
+    let lastMissNote = '';
+
+    for (const cand of mergedItems) {
       if (cand.valid === 'dead' || seenUrls.has(cand.url)) continue;
       const evalRes = evaluateMatchAndNaming({
         subTitle: displayTitle,
@@ -2017,12 +2427,91 @@ export class CloudSubStore {
         noiseWords: this.cfg.noise_words,
         minScore: this.cfg.min_score,
         note: cand.note,
+        seasonMap: sub.season_map,
         customReplaceRules: customRules,
         libraryRootPath: this.cfg.library_root_path,
         categoryDirs: this.cfg.category_dirs,
       });
 
-      if (evalRes.verdict === 'auto_transfer' && this.cfg.auto_transfer) {
+      const decision = evaluateCandidatePriorityAndDedup({
+        cloud: cand.cloud,
+        valid: cand.valid,
+        note: cand.note,
+        mediaType: sub.media_type,
+        evalRes,
+        libCheck: Boolean(this.cfg.lib_check),
+        haveEps: effectiveHaveEps,
+        missingEps: effectiveMissingEps,
+        existingQualityText: existingLib?.quality,
+      });
+
+      if (evalRes.verdict === 'auto_transfer') {
+        if (!decision.allow) {
+          skippedByLib += 1;
+          seenUrls.add(cand.url);
+          this.found.unshift({
+            id: ++this.nextFoundId,
+            sub_id: sub.id,
+            sub_title: displayTitle,
+            cloud: cand.cloud,
+            url: cand.url,
+            pw: cand.pw,
+            note: cand.note,
+            score: evalRes.score,
+            matched: false,
+            transferred: false,
+            msg: decision.skipReason || 'Emby 库已存在，跳过重复转存',
+            created_at: nowSec(),
+            updated_at: nowSec(),
+          });
+          if (this.found.length > 300) this.found.length = 300;
+          continue;
+        }
+        autoCandidates.push({
+          cand,
+          evalRes,
+          priorityScore: decision.priorityScore,
+          isUpgrade: decision.isUpgrade,
+        });
+      } else if (evalRes.verdict === 'pending_review') {
+        if (!decision.allow) {
+          skippedByLib += 1;
+          continue;
+        }
+        pendingCandidates.push({
+          cand,
+          evalRes,
+          priorityScore: decision.priorityScore,
+          isUpgrade: decision.isUpgrade,
+        });
+      } else if (evalRes.verdict === 'rejected') {
+        const failedGate = evalRes.gates.find((g) => !g.passed);
+        const failDetail = failedGate ? `${failedGate.name}：${failedGate.detail}` : '';
+        if (/必含词|排除词|年份/.test(failDetail)) {
+          skippedByRuleCount += 1;
+          lastRuleSkipNote = cand.note;
+          lastRuleSkipReason = failDetail;
+        } else if (!lastMissNote) {
+          lastMissNote = cand.note;
+        }
+      }
+    }
+
+    // Sort by composite priority (quality_rank + 115 bonus + alive bonus + new-ep bonus + match score), then newest datetime
+    const sortByPriority = (a: RankedCandidate, b: RankedCandidate) => {
+      if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
+      return String(b.cand.datetime || '').localeCompare(String(a.cand.datetime || ''));
+    };
+    autoCandidates.sort(sortByPriority);
+    pendingCandidates.sort(sortByPriority);
+
+    let transferred = 0;
+    let upgradedCount = 0;
+    let queuedPending = 0;
+
+    if (this.cfg.auto_transfer) {
+      for (const item of autoCandidates) {
+        if (transferred >= 2) break;
         const xfer = await this.executeTransferReal({
           subId: sub.id,
           tmdbId: sub.tmdb_id,
@@ -2031,44 +2520,330 @@ export class CloudSubStore {
           year: sub.year,
           genres: sub.genres,
           region: sub.region,
-          cloud: cand.cloud,
-          url: cand.url,
-          pw: cand.pw,
-          note: cand.note,
-          score: evalRes.score,
+          cloud: item.cand.cloud,
+          url: item.cand.url,
+          pw: item.cand.pw,
+          note: item.cand.note,
+          score: item.evalRes.score,
         });
-        seenUrls.add(cand.url);
-        if (xfer.ok) transferred += 1;
-        if (transferred >= 2) break;
-      } else if (evalRes.verdict === 'pending_review' && queuedPending < 2) {
-        if (!this.pending.some((p) => p.url === cand.url)) {
-          this.pending.unshift({
-            id: ++this.nextPendingId,
-            sub_id: sub.id,
-            tmdb_id: sub.tmdb_id,
-            media_type: sub.media_type,
-            title: displayTitle,
-            year: sub.year,
-            poster: sub.poster,
-            cloud: cand.cloud,
-            url: cand.url,
-            pw: cand.pw,
-            note: cand.note,
-            score: evalRes.score,
-            reason: '分数擦边 · 待人工核验',
-            ai_verdict: '待核验',
-            state: 'wait',
-            created_at: nowSec(),
-          });
-          queuedPending += 1;
+        seenUrls.add(item.cand.url);
+        if (xfer.ok) {
+          transferred += 1;
+          if (item.isUpgrade) upgradedCount += 1;
         }
       }
     }
 
-    const msg = `《${displayTitle}》PanSou 检出 ${ps.items.length} 条，自动归档 ${transferred} 条，待确认 ${queuedPending} 条`;
+    for (const item of pendingCandidates) {
+      if (queuedPending >= 2) break;
+      if (!this.pending.some((p) => p.url === item.cand.url)) {
+        this.pending.unshift({
+          id: ++this.nextPendingId,
+          sub_id: sub.id,
+          tmdb_id: sub.tmdb_id,
+          media_type: sub.media_type,
+          title: displayTitle,
+          year: sub.year,
+          poster: sub.poster,
+          cloud: item.cand.cloud,
+          url: item.cand.url,
+          pw: item.cand.pw,
+          note: item.cand.note,
+          score: item.evalRes.score,
+          reason: item.isUpgrade
+            ? `高画质洗版候选（规格分 ${item.evalRes.quality_rank}）· 待人工核验`
+            : `分数擦边（规格分 ${item.evalRes.quality_rank}）· 待人工核验`,
+          ai_verdict: '待核验',
+          state: 'wait',
+          created_at: nowSec(),
+        });
+        queuedPending += 1;
+      }
+    }
+
+    // Dynamic skipwatch / suspects tracking
+    if (transferred > 0) {
+      sub.skip_rounds = 0;
+      sub.miss_rounds = 0;
+      this.suspects = this.suspects.filter((sp) => sp.sub_id !== sub.id);
+    } else if (sub.status === 'active') {
+      if (skippedByRuleCount > 0 && autoCandidates.length === 0) {
+        sub.skip_rounds = (sub.skip_rounds || 0) + 1;
+        if (sub.skip_rounds >= 2) {
+          this.upsertSuspect(
+            sub,
+            'skip',
+            sub.skip_rounds,
+            `连续 ${sub.skip_rounds} 轮因筛选规则跳过候选（${lastRuleSkipReason || '必含词/排除词偏严'}）`,
+            lastRuleSkipNote || displayTitle
+          );
+        }
+      } else if (
+        mergedItems.length > 0 &&
+        autoCandidates.length === 0 &&
+        pendingCandidates.length === 0 &&
+        skippedByLib === 0
+      ) {
+        sub.miss_rounds = (sub.miss_rounds || 0) + 1;
+        if (sub.miss_rounds >= 3) {
+          this.upsertSuspect(
+            sub,
+            'miss',
+            sub.miss_rounds,
+            `连续 ${sub.miss_rounds} 轮 PanSou 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
+            lastMissNote || mergedItems[0]?.note || displayTitle
+          );
+        }
+      }
+    }
+
+    const extraNotes: string[] = [];
+    if (aliasUsed) extraNotes.push(`别名兜底「${aliasUsed}」`);
+    if (upgradedCount > 0) extraNotes.push(`含洗版 ${upgradedCount} 条`);
+    if (skippedByLib > 0) extraNotes.push(`Emby 去重跳过 ${skippedByLib} 条`);
+    const suffix = extraNotes.length > 0 ? `（${extraNotes.join('，')}）` : '';
+    const msg = `《${displayTitle}》PanSou 检出 ${mergedItems.length} 条，按画质/115 优选后自动归档 ${transferred} 条，待确认 ${queuedPending} 条${suffix}`;
     this.addLog('INFO', '单条轮询', msg);
     this.persist();
     return { ok: true, msg };
+  }
+
+  private upsertSuspect(
+    sub: Subscription,
+    kind: 'skip' | 'miss',
+    rounds: number,
+    reason: string,
+    lastNote: string
+  ): void {
+    const existing = this.suspects.find((s) => s.sub_id === sub.id);
+    const now = nowSec();
+    if (existing) {
+      existing.kind = kind;
+      existing.rounds = rounds;
+      existing.reason = reason;
+      existing.last_note = lastNote;
+      existing.updated_at = now;
+      return;
+    }
+    const maxId = this.suspects.reduce((m, x) => (x.id > m ? x.id : m), 10);
+    this.suspects.unshift({
+      id: maxId + 1,
+      sub_id: sub.id,
+      title: sub.official || sub.title,
+      year: sub.year,
+      media_type: sub.media_type,
+      poster: sub.poster,
+      kind,
+      rounds,
+      reason,
+      last_note: lastNote,
+      updated_at: now,
+    });
+  }
+
+  runSkipWatchReal(): { ok: boolean; count: number; msg: string } {
+    const activeIds = new Set(this.subs.filter((s) => s.status === 'active').map((s) => s.id));
+    // Prune suspects whose subscription was deleted, paused, or completed
+    this.suspects = this.suspects.filter((sp) => activeIds.has(sp.sub_id));
+
+    for (const sub of this.subs) {
+      if (sub.status !== 'active') continue;
+      if ((sub.skip_rounds || 0) >= 2) {
+        this.upsertSuspect(
+          sub,
+          'skip',
+          sub.skip_rounds || 2,
+          `连续 ${sub.skip_rounds} 轮因必含词/排除词/年份规则跳过候选资源`,
+          sub.alias || sub.official || sub.title
+        );
+      } else if ((sub.miss_rounds || 0) >= 3) {
+        this.upsertSuspect(
+          sub,
+          'miss',
+          sub.miss_rounds || 3,
+          `连续 ${sub.miss_rounds} 轮搜源未达到匹配阈值，建议检查别名或标题纠偏表`,
+          sub.official || sub.title
+        );
+      }
+    }
+
+    const count = this.suspects.length;
+    const msg =
+      count > 0
+        ? `跳过错漏巡检完成：当前共有 ${count} 条疑似误判订阅待复核`
+        : '跳过错漏巡检完成：所有追更中订阅规则命中正常，无疑似误判';
+    const job = this.jobs.find((j) => j.key === 'skipwatch');
+    if (job) {
+      job.last_run_at = nowSec();
+      job.last_status = count > 0 ? 'warn' : 'ok';
+      job.last_summary = msg;
+    }
+    this.addLog(count > 0 ? 'WARN' : 'INFO', '跳过错漏', msg);
+    this.persist();
+    return { ok: true, count, msg };
+  }
+
+  async clean115ExpiredStagingNow(): Promise<{
+    ok: boolean;
+    removed: number;
+    skippedProtected: number;
+    msg: string;
+  }> {
+    if (!this.secrets.cookie115.trim()) {
+      return { ok: true, removed: 0, skippedProtected: 0, msg: '未登录 115 网盘，跳过暂存过期清理' };
+    }
+    const protectedNames: string[] = [];
+    for (const p of this.pending) {
+      if (p.state === 'wait' && p.from_staging) {
+        if (p.title) protectedNames.push(p.title);
+        const rawMatch = p.note.match(/【同系列发现】([^（(]+)/);
+        if (rawMatch?.[1]) protectedNames.push(rawMatch[1].trim());
+      }
+    }
+    const res = await clean115ExpiredStagingReal(
+      this.secrets.cookie115,
+      this.cfg.cdir_cid || '0',
+      this.cfg.clean_115_days || 7,
+      protectedNames
+    );
+    this.addLog(res.ok ? 'INFO' : 'WARN', '115暂存过期清理', res.msg);
+    this.persist();
+    return res;
+  }
+
+  async runSystemDiagnosticsReal(): Promise<{
+    ok: boolean;
+    checked_at: number;
+    items: DiagnosticCheckItem[];
+  }> {
+    const timed = async (
+      key: string,
+      label: string,
+      fn: () => Promise<{ status: DiagnosticCheckItem['status']; detail: string }>
+    ): Promise<DiagnosticCheckItem> => {
+      const t0 = Date.now();
+      try {
+        const r = await fn();
+        return { key, label, status: r.status, detail: r.detail, latencyMs: Date.now() - t0 };
+      } catch (err) {
+        return {
+          key,
+          label,
+          status: 'error',
+          detail: (err as Error).message || '探测异常',
+          latencyMs: Date.now() - t0,
+        };
+      }
+    };
+
+    const items = await Promise.all([
+      timed('p115', '115 网盘凭据与接口', async () => {
+        if (!this.secrets.cookie115.trim()) {
+          return { status: 'unconfigured', detail: '尚未登录 115 网盘（请扫码或导入 Cookie）' };
+        }
+        const rl = get115RateLimitState();
+        if (rl.backoffRemainingSec > 0) {
+          return {
+            status: 'warn',
+            detail: `UID ${this.cfg.p115_uid_masked || '已登录'} · 当前处于风控退避窗口（剩余 ${rl.backoffRemainingSec}s）`,
+          };
+        }
+        const probe = await list115FilesReal(this.secrets.cookie115, this.cfg.library_root_cid || '0', 1);
+        if (!probe.ok) {
+          return { status: 'error', detail: probe.error || '115 接口访问失败，请检查 Cookie 有效性' };
+        }
+        return {
+          status: 'ok',
+          detail: `会话有效（UID ${this.cfg.p115_uid_masked || '已验证'} · 通道 ${this.cfg.p115_login_app || 'manual'}）`,
+        };
+      }),
+
+      timed('aliyun', '阿里云盘秒传通道', async () => {
+        if (!this.secrets.ali_refresh_token.trim()) {
+          return { status: 'unconfigured', detail: '未配置阿里云盘（可选，用于阿里→115 真秒传）' };
+        }
+        if (this.cfg.ali_auth_circuit_open) {
+          return { status: 'error', detail: '认证熔断已开启，请重新扫码登录或点击重连阿里云盘' };
+        }
+        const auth = await refreshAliTokenReal(this.secrets.ali_refresh_token, (newRt) => {
+          this.secrets.ali_refresh_token = newRt;
+          this.persist();
+        });
+        if (!auth.ok) {
+          return { status: 'error', detail: auth.msg };
+        }
+        return { status: 'ok', detail: auth.msg };
+      }),
+
+      timed('tmdb', 'TMDB 元数据服务', async () => {
+        if (!this.secrets.tmdb_api_key.trim()) {
+          return { status: 'unconfigured', detail: '未配置 TMDB API Key（榜单/搜索将仅使用本地缓存）' };
+        }
+        const base = (this.cfg.tmdb_base || 'https://api.themoviedb.org/3').trim().replace(/\/+$/, '');
+        const chk = validateServiceUrl(base, { allowLan: true });
+        if (!chk.ok) return { status: 'error', detail: `TMDB 基址无效：${chk.reason}` };
+        const sr = await searchTmdb({ base, apiKey: this.secrets.tmdb_api_key, kw: '三体', kind: 'tv' });
+        if (!sr.ok) return { status: 'error', detail: `TMDB 请求失败：${sr.error || '网络异常'}` };
+        return { status: 'ok', detail: `TMDB 接口连通正常（命中 ${sr.items.length} 条测试结果）` };
+      }),
+
+      timed('pansou', 'PanSou 搜源引擎', async () => {
+        const base = (this.cfg.pansou_url || '').trim().replace(/\/+$/, '');
+        if (!base) {
+          return { status: 'unconfigured', detail: '未配置 PanSou 地址（自动搜源追更尚未启用）' };
+        }
+        const chk = validateServiceUrl(base, { allowLan: true });
+        if (!chk.ok) return { status: 'error', detail: `PanSou 地址无效：${chk.reason}` };
+        const res = await fetch(base, { method: 'GET', signal: AbortSignal.timeout(6000) });
+        if (res.status >= 500) {
+          return { status: 'warn', detail: `PanSou 服务响应 HTTP ${res.status}` };
+        }
+        return { status: 'ok', detail: `PanSou 服务可达（HTTP ${res.status}）` };
+      }),
+
+      timed('emby', 'Emby 媒体库直读', async () => {
+        if (!this.cfg.emby_url.trim() || !this.secrets.emby_api_key.trim()) {
+          return { status: 'unconfigured', detail: '未配置 Emby 地址或 API Key' };
+        }
+        const probe = await checkEmbyConnectionReal({
+          embyUrl: this.cfg.emby_url,
+          apiKey: this.secrets.emby_api_key,
+        });
+        return { status: probe.ok ? 'ok' : 'error', detail: probe.msg };
+      }),
+
+      timed('strm', 'STRM 本地目录与 302', async () => {
+        if (!this.cfg.strm_enable) {
+          return { status: 'warn', detail: 'STRM 自动生成已关闭' };
+        }
+        const dir = (this.cfg.strm_dir || '').trim();
+        if (!dir) return { status: 'error', detail: 'STRM 输出目录为空' };
+        fs.mkdirSync(dir, { recursive: true });
+        fs.accessSync(dir, fs.constants.W_OK);
+        const cnt = countStrmFiles(dir);
+        return {
+          status: 'ok',
+          detail: `目录可写（当前 ${cnt} 个 .strm · 模式 ${this.cfg.strm_redirect_mode || '302'}）`,
+        };
+      }),
+
+      timed('wecom', '企业微信告警推送', async () => {
+        if (!this.cfg.wecom_corpid.trim() || !this.secrets.wecom_secret.trim()) {
+          return { status: 'unconfigured', detail: '未配置企业微信通知（可选）' };
+        }
+        const chk = validateServiceUrl(this.cfg.wecom_proxy || 'https://qyapi.weixin.qq.com', {
+          allowLan: true,
+        });
+        if (!chk.ok) return { status: 'error', detail: `企微代理地址无效：${chk.reason}` };
+        return {
+          status: 'ok',
+          detail: `已配置（AgentId ${this.cfg.wecom_agentid || '—'} · 接收人 ${this.cfg.wecom_touser || '@all'}）`,
+        };
+      }),
+    ]);
+
+    const ok = items.every((it) => it.status !== 'error');
+    return { ok, checked_at: nowSec(), items };
   }
 
   syncEmbyLibrary(): { items: number; files: number } {
@@ -2090,6 +2865,570 @@ export class CloudSubStore {
     );
     this.persist();
     return { items: this.library.length, files };
+  }
+
+  private getShanghaiDateYmd(): string {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(new Date());
+      const y = parts.find((p) => p.type === 'year')?.value || '';
+      const m = parts.find((p) => p.type === 'month')?.value || '';
+      const d = parts.find((p) => p.type === 'day')?.value || '';
+      if (y && m && d) return `${y}-${m}-${d}`;
+    } catch {
+      // fallback
+    }
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  async checkin115Now(): Promise<{
+    ok: boolean;
+    alreadyChecked?: boolean;
+    points?: number;
+    continuousDays?: number;
+    msg: string;
+  }> {
+    const res = await checkin115Real(this.secrets.cookie115, this.cfg.p115_login_app);
+    const today = this.getShanghaiDateYmd();
+    this.cfg.checkin_115_last_msg = res.msg;
+    if (res.ok) {
+      this.cfg.checkin_115_last_date = today;
+    }
+
+    const job = this.jobs.find((j) => j.key === 'checkin_115');
+    if (job) {
+      job.last_run_at = nowSec();
+      job.last_status = res.ok ? 'ok' : 'warn';
+      job.last_summary = res.msg;
+      job.interval_label = `每日 ${this.cfg.checkin_115_at || '08:30'}`;
+      job.enabled = Boolean(this.cfg.checkin_115_enable);
+    }
+
+    this.addLog(res.ok ? 'INFO' : 'WARN', '115每日签到', res.msg);
+
+    if (
+      res.ok &&
+      !res.alreadyChecked &&
+      this.cfg.wecom_corpid &&
+      this.secrets.wecom_secret
+    ) {
+      await sendWecomTextReal({
+        corpid: this.cfg.wecom_corpid,
+        secret: this.secrets.wecom_secret,
+        agentid: this.cfg.wecom_agentid,
+        touser: this.cfg.wecom_touser,
+        proxy: this.cfg.wecom_proxy,
+        title: '115 每日签到成功',
+        text: `${res.msg}（日期：${today}）`,
+      });
+    }
+
+    this.persist();
+    return res;
+  }
+
+  async merge115DuplicateFolders(): Promise<{
+    ok: boolean;
+    mergedFolders: number;
+    movedItems: number;
+    renamedOrphans: number;
+    msg: string;
+  }> {
+    if (!this.secrets.cookie115.trim()) {
+      const msg = '未登录 115 网盘，请先在「网盘与分类路径」扫码登录后再执行重复目录合并';
+      this.addLog('WARN', '合并重复目录', msg);
+      this.persist();
+      return { ok: false, mergedFolders: 0, movedItems: 0, renamedOrphans: 0, msg };
+    }
+
+    const res = await merge115DuplicateFoldersReal(
+      this.secrets.cookie115,
+      this.cfg.library_root_cid || '0'
+    );
+    this.addLog(res.ok ? 'INFO' : 'WARN', '合并重复目录', res.msg);
+
+    if (res.ok && (res.mergedFolders > 0 || res.renamedOrphans > 0)) {
+      if (this.cfg.strm_enable) {
+        await this.syncStrmLibraryReal();
+      } else if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
+        await triggerEmbyRefreshReal({
+          embyUrl: this.cfg.emby_url,
+          apiKey: this.secrets.emby_api_key,
+        });
+      }
+    }
+
+    this.persist();
+    return res;
+  }
+
+  async archiveStaging115(dry: boolean) {
+    const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
+    const res = await archive115StagingReal({
+      cookie: this.secrets.cookie115,
+      stagingCid: this.cfg.cdir_cid || '0',
+      libraryRootCid: this.cfg.library_root_cid || '0',
+      subs: this.subs,
+      categoryDirs: this.cfg.category_dirs,
+      tmdbBase: this.cfg.tmdb_base,
+      tmdbApiKey: this.secrets.tmdb_api_key,
+      customReplaceRules: parsedRules.rows,
+      upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+      dry,
+      strmConfig: {
+        enable: this.cfg.strm_enable,
+        dir: this.cfg.strm_dir,
+        baseUrl: this.cfg.strm_base_url,
+        secret: this.secrets.strm_secret,
+      },
+    });
+    this.addLog(res.ok ? 'INFO' : 'WARN', dry ? '存量归档演练' : '存量分类归档', res.msg);
+    if (
+      !dry &&
+      res.ok &&
+      res.archivedCount > 0 &&
+      this.cfg.emby_auto_refresh &&
+      this.cfg.emby_url &&
+      this.secrets.emby_api_key
+    ) {
+      await triggerEmbyRefreshReal({
+        embyUrl: this.cfg.emby_url,
+        apiKey: this.secrets.emby_api_key,
+      });
+    }
+    this.persist();
+    return res;
+  }
+
+  async cleanAliTempNow(): Promise<{ ok: boolean; removed: number; msg: string }> {
+    if (!this.secrets.ali_refresh_token.trim()) {
+      return { ok: true, removed: 0, msg: '未登录阿里云盘，跳过阿里暂存清理' };
+    }
+    if (this.cfg.ali_auth_circuit_open) {
+      return { ok: false, removed: 0, msg: '阿里云盘认证熔断中，已跳过暂存清理' };
+    }
+    const res = await cleanAliTempDirReal(
+      this.secrets.ali_refresh_token,
+      this.cfg.ali_parent_id,
+      this.cfg.ali_temp_keep_hours || 2,
+      (newRt) => {
+        this.secrets.ali_refresh_token = newRt;
+        this.persist();
+      }
+    );
+    this.addLog(res.ok ? 'INFO' : 'WARN', '阿里暂存清理', res.msg);
+    this.persist();
+    return res;
+  }
+
+  async runAiPendingReview(): Promise<{
+    ok: boolean;
+    reviewed: number;
+    approved: number;
+    rejected: number;
+    msg: string;
+  }> {
+    const waiting = this.pending.filter((p) => p.state === 'wait').slice(0, 5);
+    const job = this.jobs.find((j) => j.key === 'ai');
+
+    if (waiting.length === 0) {
+      const msg = '待确认队列为空，无需 AI 核验';
+      if (job) {
+        job.last_run_at = nowSec();
+        job.last_status = 'ok';
+        job.last_summary = msg;
+      }
+      this.persist();
+      return { ok: true, reviewed: 0, approved: 0, rejected: 0, msg };
+    }
+
+    if (!this.cfg.llm_base.trim()) {
+      const msg = '未配置 LLM 接口基址，跳过 AI 擦边核验';
+      if (job) {
+        job.last_run_at = nowSec();
+        job.last_status = 'warn';
+        job.last_summary = msg;
+      }
+      this.persist();
+      return { ok: false, reviewed: 0, approved: 0, rejected: 0, msg };
+    }
+
+    let reviewed = 0;
+    let approved = 0;
+    let rejected = 0;
+
+    for (const item of waiting) {
+      const sub = this.subs.find((s) => s.id === item.sub_id);
+      const prompt = [
+        '你是影视订阅审核助手。请判断候选资源是否与目标作品匹配，仅输出单行严格 JSON：{"verdict":"approve"|"reject"|"unsure","reason":"简短中文理由"}',
+        `目标作品：${item.title} (${item.year || '未知年份'})，类型：${item.media_type === 'movie' ? '电影' : '剧集'}，别名：${sub?.alias || '无'}`,
+        `候选标题：${item.note}`,
+        `来源：${item.cloud}，规则初评分：${item.score}，待审原因：${item.reason}`,
+        '规则：如果是同作品正片或高质量洗版则 approve；如果是无关作品/枪版/解说/广告/预告则 reject；拿不准则 unsure。',
+      ].join('\n');
+
+      const llmRes = await callLlmReal({
+        base: this.cfg.llm_base,
+        model: this.cfg.llm_model,
+        apiKey: this.secrets.llm_api_key,
+        prompt,
+      });
+      if (!llmRes.ok) {
+        item.ai_verdict = `AI 调用失败：${llmRes.reply.slice(0, 60)}`;
+        continue;
+      }
+
+      reviewed += 1;
+      const jsonMatch = llmRes.reply.match(/\{[\s\S]*\}/);
+      let verdict: 'approve' | 'reject' | 'unsure' = 'unsure';
+      let reason = llmRes.reply.slice(0, 80);
+      if (jsonMatch) {
+        try {
+          const parsed = JSON.parse(jsonMatch[0]) as { verdict?: string; reason?: string };
+          if (parsed.verdict === 'approve' || parsed.verdict === 'reject' || parsed.verdict === 'unsure') {
+            verdict = parsed.verdict;
+          }
+          if (parsed.reason) reason = String(parsed.reason).slice(0, 100);
+        } catch {
+          // keep fallback
+        }
+      }
+
+      item.ai_verdict = `${this.cfg.llm_model} 判定 [${verdict}]：${reason}`;
+
+      if (verdict === 'reject') {
+        item.state = 'ignored';
+        rejected += 1;
+      } else if (verdict === 'approve' && this.cfg.auto_transfer) {
+        const xfer = await this.executeTransferReal({
+          subId: item.sub_id || 0,
+          tmdbId: item.tmdb_id || sub?.tmdb_id,
+          mediaType: item.media_type,
+          subTitle: item.title,
+          year: item.year,
+          genres: sub?.genres,
+          region: sub?.region,
+          cloud: item.cloud,
+          url: item.url,
+          pw: item.pw,
+          note: item.note,
+          score: item.score,
+        });
+        if (xfer.ok) {
+          item.state = 'done';
+          approved += 1;
+        }
+      }
+    }
+
+    const msg = `AI 核验完成（模型 ${this.cfg.llm_model}）：处理 ${reviewed} 条，自动放行归档 ${approved} 条，拦截忽略 ${rejected} 条`;
+    if (job) {
+      job.last_run_at = nowSec();
+      job.last_status = 'ok';
+      job.last_summary = msg;
+    }
+    this.addLog('INFO', 'AI擦边核验', msg);
+    this.persist();
+    return { ok: true, reviewed, approved, rejected, msg };
+  }
+
+  async runDailyReport(): Promise<{ ok: boolean; pushed: boolean; msg: string; report: string }> {
+    const now = nowSec();
+    const since = now - 86400;
+    const today = this.getShanghaiDateYmd();
+
+    const archived24h = this.archiveLedger.filter((a) => a.ts >= since).length;
+    const transferred24h = this.found.filter((f) => f.transferred && f.created_at >= since).length;
+    const warnErr24h = this.logs.filter(
+      (l) => l.ts >= since && (l.level === 'WARN' || l.level === 'ERROR')
+    ).length;
+    const activeCount = this.subs.filter((s) => s.status === 'active').length;
+    const doneCount = this.subs.filter((s) => s.status === 'done').length;
+    const waitPending = this.pending.filter((p) => p.state === 'wait').length;
+    const strmCount = countStrmFiles(this.cfg.strm_dir);
+    const rl = get115RateLimitState();
+
+    const lines = [
+      `统计日期：${today}`,
+      `近 24h 自动归档：${Math.max(archived24h, transferred24h)} 次`,
+      `追更中订阅：${activeCount} 条 · 已完结：${doneCount} 条 · 待确认：${waitPending} 条`,
+      `Emby 片库：${this.library.length} 部（${this.getLibraryFileTotal()} 文件）· 本地 STRM：${strmCount} 个`,
+      `115 签到状态：${this.cfg.checkin_115_last_date === today ? `今日已签（${this.cfg.checkin_115_last_msg || '成功'}）` : this.cfg.checkin_115_last_msg || '今日未签'}`,
+      `近 24h 告警/错误日志：${warnErr24h} 条${rl.backoffRemainingSec > 0 ? ` · 115 限流退避剩余 ${rl.backoffRemainingSec}s` : ''}`,
+    ];
+    const report = lines.join('\n');
+
+    let pushed = false;
+    let pushNote = '（未配置企微，仅写入本地日志）';
+    if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
+      const sendRes = await sendWecomTextReal({
+        corpid: this.cfg.wecom_corpid,
+        secret: this.secrets.wecom_secret,
+        agentid: this.cfg.wecom_agentid,
+        touser: this.cfg.wecom_touser,
+        proxy: this.cfg.wecom_proxy,
+        title: `云影订阅 CloudSub 每日简报 (${today})`,
+        text: report,
+      });
+      pushed = sendRes.ok;
+      pushNote = sendRes.ok ? '（已推送至企业微信）' : `（企微推送失败：${sendRes.msg}）`;
+    }
+
+    this.cfg.daily_report_last_date = today;
+    const msg = `每日日报已生成：近 24h 归档 ${Math.max(archived24h, transferred24h)} 次，STRM ${strmCount} 个，告警 ${warnErr24h} 条${pushNote}`;
+    const job = this.jobs.find((j) => j.key === 'daily');
+    if (job) {
+      job.last_run_at = now;
+      job.last_status = 'ok';
+      job.last_summary = msg;
+    }
+    this.addLog('INFO', '每日日报', msg);
+    this.persist();
+    return { ok: true, pushed, msg, report };
+  }
+
+  exportBackup(): {
+    version: number;
+    exported_at: string;
+    cfg: InternalConfig;
+    subs: Subscription[];
+    wordsReplaceText: string;
+  } {
+    // Strictly sanitized backup: NEVER exports secrets, cookies, API keys, or tokens
+    return {
+      version: 1,
+      exported_at: new Date().toISOString(),
+      cfg: {
+        ...this.cfg,
+        category_dirs: { ...this.cfg.category_dirs },
+      },
+      subs: this.subs.map((s) => ({ ...s, genres: [...s.genres], extra_list: [...s.extra_list] })),
+      wordsReplaceText: this.wordsReplaceText,
+    };
+  }
+
+  restoreBackup(raw: unknown): { ok: boolean; restoredSubs: number; msg: string } {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, restoredSubs: 0, msg: '备份文件格式无效：根节点必须是 JSON 对象' };
+    }
+    const payload = raw as Record<string, unknown>;
+    if (payload.version !== 1) {
+      return { ok: false, restoredSubs: 0, msg: '不支持的备份版本号（仅支持 version=1）' };
+    }
+
+    // Validate URLs in cfg before applying anything
+    const incomingCfg =
+      payload.cfg && typeof payload.cfg === 'object' && !Array.isArray(payload.cfg)
+        ? (payload.cfg as Record<string, unknown>)
+        : null;
+
+    if (incomingCfg) {
+      for (const lanUrlField of [
+        'emby_url',
+        'tmdb_base',
+        'pansou_url',
+        'llm_base',
+        'wecom_proxy',
+        'strm_base_url',
+      ] as const) {
+        const val = incomingCfg[lanUrlField];
+        if (typeof val === 'string' && val.trim() !== '') {
+          const chk = validateServiceUrl(val.trim(), { allowLan: true });
+          if (!chk.ok) {
+            return { ok: false, restoredSubs: 0, msg: `备份中 ${lanUrlField} 无效：${chk.reason}` };
+          }
+        }
+      }
+      if (typeof incomingCfg.public_url === 'string' && incomingCfg.public_url.trim() !== '') {
+        const chk = validateServiceUrl(incomingCfg.public_url.trim(), { allowLan: false });
+        if (!chk.ok) {
+          return { ok: false, restoredSubs: 0, msg: `备份中 public_url 无效：${chk.reason}` };
+        }
+      }
+
+      const numKeys = [
+        'poll_interval_min',
+        'min_score',
+        'done_poll_hours',
+        'ali_temp_keep_hours',
+        'clean_115_days',
+        'clean_ali_days',
+        'strm_cache_min',
+        'job_watchdog_min',
+        'job_skipwatch_min',
+        'job_audit_min',
+        'job_clean_empty_min',
+        'job_emby_sync_min',
+        'job_strm_sync_hours',
+        'job_ai_review_min',
+        'job_lookback_min',
+      ] as const;
+      for (const k of numKeys) {
+        if (incomingCfg[k] !== undefined && Number.isFinite(Number(incomingCfg[k]))) {
+          (this.cfg as unknown as Record<string, unknown>)[k] = Number(incomingCfg[k]);
+        }
+      }
+
+      const boolKeys = [
+        'auto_transfer',
+        'lib_check',
+        'emby_truth',
+        'emby_auto_refresh',
+        'strm_enable',
+        'strm_prune_orphans',
+        'strm_sync_subtitles',
+        'strm_delete_cloud_on_missing',
+        'upgrade_delete_old',
+        'checkin_115_enable',
+        'jobs_enable',
+      ] as const;
+      for (const k of boolKeys) {
+        if (typeof incomingCfg[k] === 'boolean') {
+          (this.cfg as unknown as Record<string, unknown>)[k] = incomingCfg[k];
+        }
+      }
+
+      const strKeys = [
+        'cdir_cid',
+        'cdir_path',
+        'library_root_cid',
+        'library_root_path',
+        'ali_parent_id',
+        'ali_path',
+        'emby_url',
+        'strm_dir',
+        'strm_base_url',
+        'tmdb_base',
+        'pansou_url',
+        'exclude_words',
+        'noise_words',
+        'llm_base',
+        'llm_model',
+        'wecom_corpid',
+        'wecom_agentid',
+        'wecom_touser',
+        'wecom_proxy',
+        'public_url',
+        'job_daily_at',
+        'checkin_115_at',
+      ] as const;
+      for (const k of strKeys) {
+        if (typeof incomingCfg[k] === 'string') {
+          (this.cfg as unknown as Record<string, unknown>)[k] = incomingCfg[k].trim();
+        }
+      }
+
+      if (
+        incomingCfg.done_action === 'keep' ||
+        incomingCfg.done_action === 'stop' ||
+        incomingCfg.done_action === 'remove'
+      ) {
+        this.cfg.done_action = incomingCfg.done_action;
+      }
+      if (incomingCfg.strm_redirect_mode === '302' || incomingCfg.strm_redirect_mode === 'proxy') {
+        this.cfg.strm_redirect_mode = incomingCfg.strm_redirect_mode;
+      }
+      if (
+        incomingCfg.category_dirs &&
+        typeof incomingCfg.category_dirs === 'object' &&
+        !Array.isArray(incomingCfg.category_dirs)
+      ) {
+        const cd = incomingCfg.category_dirs as Record<string, unknown>;
+        this.cfg.category_dirs = {
+          movie: String(cd.movie || this.cfg.category_dirs.movie).trim(),
+          tv: String(cd.tv || this.cfg.category_dirs.tv).trim(),
+          anime: String(cd.anime || this.cfg.category_dirs.anime).trim(),
+          documentary: String(cd.documentary || this.cfg.category_dirs.documentary).trim(),
+        };
+      }
+    }
+
+    let restoredSubs = 0;
+    if (Array.isArray(payload.subs)) {
+      if (payload.subs.length > 500) {
+        return { ok: false, restoredSubs: 0, msg: '订阅数量超过上限（最多 500 条）' };
+      }
+      const sanitizedSubs: Subscription[] = [];
+      for (const rawSub of payload.subs) {
+        if (!rawSub || typeof rawSub !== 'object') continue;
+        const s = rawSub as Record<string, unknown>;
+        const tmdbId = Number(s.tmdb_id || 0);
+        const title = String(s.official || s.title || '').trim();
+        if (!tmdbId || !title) continue;
+        const mediaType = s.media_type === 'movie' ? 'movie' : 'tv';
+        const status =
+          s.status === 'paused' || s.status === 'done' || s.status === 'active' ? s.status : 'active';
+        const region =
+          s.region === '华语' || s.region === '日韩' || s.region === '欧美' || s.region === '其他'
+            ? s.region
+            : '其他';
+        const categoryOverride =
+          s.category_override === '' ||
+          s.category_override === '电影' ||
+          s.category_override === '剧集' ||
+          s.category_override === '动漫' ||
+          s.category_override === '纪录片'
+            ? (s.category_override as MediaCategory | '')
+            : '';
+
+        sanitizedSubs.push({
+          id: Number(s.id) || sanitizedSubs.length + 1,
+          tmdb_id: tmdbId,
+          media_type: mediaType,
+          title,
+          official: title,
+          year: String(s.year || '').slice(0, 8),
+          poster: typeof s.poster === 'string' && /^(\/|https?:\/\/)/.test(s.poster) ? s.poster : '',
+          overview: String(s.overview || '').slice(0, 600),
+          genres: Array.isArray(s.genres) ? s.genres.map(String).slice(0, 8) : [],
+          region,
+          category_override: categoryOverride,
+          status,
+          state:
+            s.state === 'complete' ||
+            s.state === 'waiting_upgrade' ||
+            s.state === 'need_fix' ||
+            s.state === 'tracking'
+              ? s.state
+              : status === 'done'
+                ? 'complete'
+                : 'tracking',
+          state_detail: String(s.state_detail || '').slice(0, 100),
+          alias: String(s.alias || '').slice(0, 200),
+          include_words: String(s.include_words || '').slice(0, 200),
+          exclude_words: String(s.exclude_words || '').slice(0, 200),
+          year_strict: Boolean(s.year_strict),
+          total_eps: Math.max(0, Number(s.total_eps || (mediaType === 'movie' ? 1 : 0))),
+          have_eps: Math.max(0, Number(s.have_eps || 0)),
+          missing_eps: Math.max(0, Number(s.missing_eps || 0)),
+          special_eps: Math.max(0, Number(s.special_eps || 0)),
+          extra_list: Array.isArray(s.extra_list) ? s.extra_list.map(String).slice(0, 20) : [],
+          tmdb_status: typeof s.tmdb_status === 'string' ? s.tmdb_status.slice(0, 40) : undefined,
+          skip_rounds: Math.max(0, Number(s.skip_rounds || 0)),
+          miss_rounds: Math.max(0, Number(s.miss_rounds || 0)),
+          py: String(s.py || title.toLowerCase()),
+          pyi: String(s.pyi || title.slice(0, 4).toLowerCase()),
+          created_at: Number(s.created_at) || nowSec(),
+          last_poll_at: Number(s.last_poll_at) || nowSec(),
+        });
+      }
+      this.subs = sanitizedSubs;
+      restoredSubs = sanitizedSubs.length;
+    }
+
+    if (typeof payload.wordsReplaceText === 'string') {
+      this.wordsReplaceText = payload.wordsReplaceText.slice(0, 64_000);
+    }
+
+    this.syncSequenceCounters();
+    const msg = `备份恢复成功：已导入配置、纠偏表及 ${restoredSubs} 条订阅（云盘 Cookie 与密钥保持现状未覆盖）`;
+    this.addLog('INFO', '恢复备份', msg);
+    this.persist();
+    return { ok: true, restoredSubs, msg };
   }
 }
 

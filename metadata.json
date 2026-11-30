@@ -2,5 +2,7 @@
   "name": "云影订阅 CloudSub",
   "description": "自动化影视订阅、PanSou 多网盘资源匹配、115/阿里云盘转存预重命名与 Emby 入库对账控制台。",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,6 +44,143 @@ async function startServer() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // =========================================================================
+  // Optional Web Panel Password Protection (CLOUDSUB_WEB_PASSWORD)
+  // Uses server-verified HMAC Bearer tokens held only in client JS memory.
+  // =========================================================================
+  const sessionSignKey = crypto.randomBytes(32);
+  const revokedSessions = new Set<string>();
+  const loginFailures = new Map<string, { count: number; resetAt: number }>();
+
+  const isWebAuthRequired = () => Boolean((process.env.CLOUDSUB_WEB_PASSWORD || '').trim());
+
+  const verifyWebPassword = (candidate: string): boolean => {
+    const expected = (process.env.CLOUDSUB_WEB_PASSWORD || '').trim();
+    if (!expected) return true;
+    const a = crypto.createHash('sha256').update(candidate, 'utf8').digest();
+    const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
+    return crypto.timingSafeEqual(a, b);
+  };
+
+  const issueWebSessionToken = (): string => {
+    const payload = Buffer.from(
+      JSON.stringify({
+        jti: crypto.randomBytes(12).toString('hex'),
+        exp: Math.floor(Date.now() / 1000) + 7 * 86400,
+      }),
+      'utf8'
+    ).toString('base64url');
+    const sig = crypto.createHmac('sha256', sessionSignKey).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  };
+
+  const extractBearerToken = (req: express.Request): string => {
+    const auth = String(req.headers.authorization || '').trim();
+    if (/^Bearer\s+/i.test(auth)) {
+      return auth.replace(/^Bearer\s+/i, '').trim();
+    }
+    return '';
+  };
+
+  const verifyWebSessionToken = (token: string): { ok: boolean; jti?: string } => {
+    if (!token || !token.includes('.')) return { ok: false };
+    const [payload, sig] = token.split('.');
+    if (!payload || !sig) return { ok: false };
+    const expected = crypto.createHmac('sha256', sessionSignKey).update(payload).digest('base64url');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return { ok: false };
+    try {
+      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+        jti?: string;
+        exp?: number;
+      };
+      if (!parsed.jti || !parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) {
+        return { ok: false };
+      }
+      if (revokedSessions.has(parsed.jti)) return { ok: false };
+      return { ok: true, jti: parsed.jti };
+    } catch {
+      return { ok: false };
+    }
+  };
+
+  app.get('/api/auth/status', (req, res) => {
+    const authRequired = isWebAuthRequired();
+    if (!authRequired) {
+      res.json({ authRequired: false, authenticated: true });
+      return;
+    }
+    const token = extractBearerToken(req);
+    const verified = verifyWebSessionToken(token);
+    res.json({ authRequired: true, authenticated: verified.ok });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    if (!isWebAuthRequired()) {
+      res.json({ ok: true, token: '' });
+      return;
+    }
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const nowMs = Date.now();
+    const rec = loginFailures.get(ip);
+    if (rec && nowMs < rec.resetAt && rec.count >= 8) {
+      res.status(429).json({ ok: false, error: '密码错误次数过多，请 10 分钟后再试' });
+      return;
+    }
+    const password = String(req.body?.password || '');
+    if (!verifyWebPassword(password)) {
+      const nextCount = rec && nowMs < rec.resetAt ? rec.count + 1 : 1;
+      loginFailures.set(ip, { count: nextCount, resetAt: nowMs + 10 * 60 * 1000 });
+      res.status(401).json({ ok: false, error: '管理密码错误' });
+      return;
+    }
+    loginFailures.delete(ip);
+    const token = issueWebSessionToken();
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    const verified = verifyWebSessionToken(token);
+    if (verified.ok && verified.jti) {
+      revokedSessions.add(verified.jti);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      status: 'healthy',
+      uptime_sec: Math.floor(process.uptime()),
+    });
+  });
+
+  app.use('/api', (req, res, next) => {
+    if (!isWebAuthRequired()) {
+      next();
+      return;
+    }
+    const p = req.path || '';
+    if (
+      p === '/health' ||
+      p.startsWith('/auth/') ||
+      p.startsWith('/ext') ||
+      p === '/strm/play' ||
+      (req.method === 'GET' && p.startsWith('/emby/image/'))
+    ) {
+      next();
+      return;
+    }
+    const token = extractBearerToken(req);
+    if (!verifyWebSessionToken(token).ok) {
+      res.status(401).json({ ok: false, error: '需要输入管理密码登录后访问' });
+      return;
+    }
     next();
   });
 
@@ -535,7 +673,22 @@ async function startServer() {
         year: item.year,
         poster: item.poster,
       });
+      await store.enrichSubscriptionMetadata(sub);
       item.sub_id = sub.id;
+
+      // If this companion/franchise folder was already held in 115 staging, archive directly from staging
+      // without re-receiving the entire parent share!
+      if (item.from_staging && store.secrets.cookie115.trim()) {
+        const stgRes = await store.archiveStaging115(false);
+        item.state = 'done';
+        store.persist();
+        res.json({
+          ok: true,
+          msg: `已新增订阅《${sub.official || sub.title}》并整理暂存区：${stgRes.msg}`,
+        });
+        return;
+      }
+
       const result = await store.executeTransferReal({
         subId: sub.id,
         tmdbId: sub.tmdb_id,
@@ -857,16 +1010,47 @@ async function startServer() {
         await store.pollSubscriptionReal(sub.id);
       }
       job.last_summary = `手动巡检完成：已处理 ${Math.min(10, activeSubs.length)}/${activeSubs.length} 个追更中订阅`;
+    } else if (key === 'skipwatch') {
+      const sw = store.runSkipWatchReal();
+      job.last_status = sw.count > 0 ? 'warn' : 'ok';
+      job.last_summary = sw.msg;
+    } else if (key === 'strm_sync') {
+      const strmRes = await store.syncStrmLibraryReal();
+      job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
+      job.last_summary = strmRes.msg;
+      job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
     } else if (key === 'clean_empty') {
+      const parts: string[] = [];
+      let anyWarn = false;
       if (store.secrets.cookie115.trim()) {
         const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
-        job.last_status = cleaned.ok ? 'ok' : 'warn';
-        job.last_summary = cleaned.msg;
-        store.addLog(cleaned.ok ? 'INFO' : 'WARN', `定时任务:${job.name}`, cleaned.msg);
-      } else {
-        job.last_summary = '未登录 115 网盘，跳过空目录清理';
-        store.addLog('INFO', `定时任务:${job.name}`, job.last_summary);
+        parts.push(cleaned.msg);
+        if (!cleaned.ok) anyWarn = true;
+
+        const expiredClean = await store.clean115ExpiredStagingNow();
+        parts.push(expiredClean.msg);
+        if (!expiredClean.ok) anyWarn = true;
       }
+      if (store.secrets.ali_refresh_token.trim()) {
+        const aliClean = await store.cleanAliTempNow();
+        parts.push(aliClean.msg);
+        if (!aliClean.ok) anyWarn = true;
+      }
+      job.last_status = anyWarn ? 'warn' : 'ok';
+      job.last_summary = parts.length > 0 ? parts.join('；') : '未登录 115 或阿里云盘，跳过清理';
+      store.addLog(anyWarn ? 'WARN' : 'INFO', `定时任务:${job.name}`, job.last_summary);
+    } else if (key === 'checkin_115') {
+      const ck = await store.checkin115Now();
+      job.last_status = ck.ok ? 'ok' : 'warn';
+      job.last_summary = ck.msg;
+    } else if (key === 'ai') {
+      const aiRes = await store.runAiPendingReview();
+      job.last_status = aiRes.ok ? 'ok' : 'warn';
+      job.last_summary = aiRes.msg;
+    } else if (key === 'daily') {
+      const rep = await store.runDailyReport();
+      job.last_status = rep.ok ? 'ok' : 'warn';
+      job.last_summary = rep.msg;
     } else {
       job.last_summary = `手动触发执行成功（${new Date().toLocaleTimeString('zh-CN')}）`;
       store.addLog('INFO', `定时任务:${job.name}`, `手动执行「${job.name}」完成：状态正常`);
@@ -909,6 +1093,10 @@ async function startServer() {
         ? (req.body.category_override as MediaCategory | '')
         : sub?.category_override;
 
+    const noteSegments = note.split(/[\\/]/).filter(Boolean);
+    const fileNameOnly = noteSegments.length > 1 ? noteSegments[noteSegments.length - 1] : undefined;
+    const seasonMap = Array.isArray(req.body?.season_map) ? req.body.season_map : sub?.season_map;
+
     const result = evaluateMatchAndNaming({
       subTitle: String(req.body?.title || sub?.official || sub?.title || '凡人修仙传'),
       subYear: String(req.body?.year || sub?.year || '2020'),
@@ -927,6 +1115,8 @@ async function startServer() {
       yearStrict: Boolean(req.body?.year_strict ?? sub?.year_strict ?? false),
       minScore: store.cfg.min_score,
       note,
+      fileNameOnly,
+      seasonMap,
       ext: String(req.body?.ext || 'mkv'),
       customReplaceRules: parsed.rows,
     });
@@ -940,37 +1130,45 @@ async function startServer() {
 
   app.post('/api/staging/archive', async (req, res) => {
     const dry = Boolean(req.body?.dry);
-    if (!store.secrets.cookie115.trim()) {
-      const msg = dry
-        ? '演练提示：未登录 115 网盘，请先在「网盘与目录」扫码登录 115 后即可真实扫描暂存区'
-        : '未登录 115 网盘，请先扫码登录 115 后再执行真实存量归档';
-      store.addLog('INFO', '存量分类归档', msg);
-      store.persist();
-      res.json({ ok: true, dry, msg });
-      return;
-    }
-    const listed = await list115DirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
-    const count = listed.ok ? listed.dirs.length : 0;
-    const msg = dry
-      ? `115 暂存区扫描完成：检测到 ${count} 个待整理目录（可按「电影/剧集/动漫/纪录片」归档）`
-      : `115 暂存区扫描完成：当前待整理子目录 ${count} 个（已校验目标库根路径）`;
-    store.addLog('INFO', '存量分类归档', msg);
-    store.persist();
-    res.json({ ok: true, dry, msg });
+    const result = await store.archiveStaging115(dry);
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.post('/api/staging/clean_empty', async (_req, res) => {
-    if (!store.secrets.cookie115.trim()) {
-      const msg = '未登录 115 网盘，请先在「网盘与目录」扫码登录后执行空目录清理';
-      store.addLog('INFO', '空目录清理', msg);
-      store.persist();
-      res.json({ ok: true, msg });
-      return;
+    const parts: string[] = [];
+    let removedTotal = 0;
+    let ok = true;
+
+    if (store.secrets.cookie115.trim()) {
+      const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+      parts.push(cleaned.msg);
+      removedTotal += cleaned.removed;
+      if (!cleaned.ok) ok = false;
+
+      const expiredClean = await store.clean115ExpiredStagingNow();
+      parts.push(expiredClean.msg);
+      removedTotal += expiredClean.removed;
+      if (!expiredClean.ok) ok = false;
     }
-    const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
-    store.addLog(cleaned.ok ? 'INFO' : 'WARN', '空目录清理', cleaned.msg);
+    if (store.secrets.ali_refresh_token.trim()) {
+      const aliClean = await store.cleanAliTempNow();
+      parts.push(aliClean.msg);
+      removedTotal += aliClean.removed;
+      if (!aliClean.ok) ok = false;
+    }
+    if (parts.length === 0) {
+      parts.push('未登录 115 或阿里云盘，请先在「网盘与分类路径」扫码登录后执行清理');
+    }
+
+    const msg = parts.join('；');
+    store.addLog(ok ? 'INFO' : 'WARN', '空目录与暂存清理', msg);
     store.persist();
-    res.json({ ok: cleaned.ok, removed: cleaned.removed, msg: cleaned.msg });
+    res.json({ ok, removed: removedTotal, msg });
+  });
+
+  app.post('/api/staging/merge_dupes', async (_req, res) => {
+    const result = await store.merge115DuplicateFolders();
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.get('/api/115/dirs', async (req, res) => {
@@ -1056,9 +1254,16 @@ async function startServer() {
     store.secrets.cookie115 = '';
     store.cfg.p115_login_app = '';
     store.cfg.p115_uid_masked = '';
+    store.cfg.checkin_115_last_date = '';
+    store.cfg.checkin_115_last_msg = '';
     store.addLog('INFO', '115 退出', '已清除服务端保存的 115 网盘登录凭据');
     store.persist();
     res.json({ ok: true, msg: '已清除 115 登录凭据' });
+  });
+
+  app.post('/api/cloud/115/checkin', async (_req, res) => {
+    const result = await store.checkin115Now();
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.get('/api/cloud/ali/qrcode', async (_req, res) => {
@@ -1168,6 +1373,7 @@ async function startServer() {
       'job_audit_min',
       'job_clean_empty_min',
       'job_emby_sync_min',
+      'job_strm_sync_hours',
       'job_ai_review_min',
       'job_lookback_min',
     ] as const;
@@ -1184,12 +1390,37 @@ async function startServer() {
       'emby_truth',
       'emby_auto_refresh',
       'strm_enable',
+      'strm_prune_orphans',
+      'strm_sync_subtitles',
+      'strm_delete_cloud_on_missing',
+      'upgrade_delete_old',
+      'checkin_115_enable',
       'jobs_enable',
     ] as const;
     for (const k of boolFields) {
       if (typeof body[k] === 'boolean') {
         (store.cfg as unknown as Record<string, unknown>)[k] = body[k];
       }
+    }
+
+    if (typeof body.checkin_115_at === 'string' && body.checkin_115_at.trim() !== '') {
+      const hm = body.checkin_115_at.trim();
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(hm)) {
+        res.status(400).json({ ok: false, msg: '115 每日签到时间格式无效，请使用 HH:MM（如 08:30）' });
+        return;
+      }
+      store.cfg.checkin_115_at = hm;
+    }
+
+    const checkinJob = store.jobs.find((j) => j.key === 'checkin_115');
+    if (checkinJob) {
+      checkinJob.enabled = Boolean(store.cfg.checkin_115_enable);
+      checkinJob.interval_label = `每日 ${store.cfg.checkin_115_at || '08:30'}`;
+    }
+    const strmJob = store.jobs.find((j) => j.key === 'strm_sync');
+    if (strmJob) {
+      strmJob.enabled = Boolean(store.cfg.strm_enable);
+      strmJob.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
     }
 
     const requiredStringFields = [
@@ -1276,6 +1507,17 @@ async function startServer() {
     res.json({ ok: true, msg: '已清空预置示例数据，当前已切换为纯净生产空库（配置与网盘凭据已保留）' });
   });
 
+  app.get('/api/system/backup', (_req, res) => {
+    const backup = store.exportBackup();
+    res.setHeader('Content-Disposition', 'attachment; filename="cloudsub-backup.json"');
+    res.json(backup);
+  });
+
+  app.post('/api/system/backup/restore', (req, res) => {
+    const result = store.restoreBackup(req.body);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
   app.get('/api/llm/test', async (_req, res) => {
     const chk = validateServiceUrl(store.cfg.llm_base, { allowLan: true });
     if (!chk.ok) {
@@ -1315,12 +1557,20 @@ async function startServer() {
     res.status(result.ok ? 200 : 400).json(result);
   });
 
-  app.get('/api/audit', (_req, res) => {
-    res.json({
-      repo: 'https://github.com/saltedfishjun/cloudsub',
-      runtime: 'Node.js 22 (SQLite WAL) + Express + Vite + React 19 + Tailwind CSS v4',
-      items: store.auditFindings,
-    });
+  app.get('/api/system/diagnostics', async (_req, res) => {
+    const result = await store.runSystemDiagnosticsReal();
+    res.json(result);
+  });
+
+  app.post('/api/settings/ext_tokens/generate', (req, res) => {
+    const readonly = Boolean(req.body?.readonly);
+    const created = store.generateExtToken(readonly);
+    res.json({ ok: true, ...created });
+  });
+
+  app.post('/api/settings/ext_tokens/clear', (_req, res) => {
+    store.clearExtTokens();
+    res.json({ ok: true, msg: '已清空全部对外 API Token' });
   });
 
   if (!IS_PROD) {

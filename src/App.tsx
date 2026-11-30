@@ -8,18 +8,18 @@ import {
   Film,
   Flame,
   History,
+  Lock,
+  LogOut,
   Menu,
   Moon,
   RefreshCw,
   ScrollText,
   Settings,
-  ShieldCheck,
   Sliders,
   Sun,
   Tv,
   X,
 } from 'lucide-react';
-import { AuditView } from './components/AuditView';
 import { MatcherSandboxView } from './components/MatcherSandboxView';
 import { MediaDetailModal } from './components/MediaDetailModal';
 import { RankingsView } from './components/RankingsView';
@@ -27,7 +27,7 @@ import { EmbyLibraryView, FoundView, LogsView } from './components/RecordsAndLog
 import { PendingView, SuspectView } from './components/ReviewQueueViews';
 import { SettingsView } from './components/SettingsView';
 import { SubscriptionsView } from './components/SubscriptionsView';
-import { apiRequest } from './lib/api';
+import { apiRequest, setAuthToken } from './lib/api';
 import type {
   AppStatePayload,
   IngestedItem,
@@ -48,8 +48,7 @@ type TabKey =
   | 'emby'
   | 'sandbox'
   | 'logs'
-  | 'settings'
-  | 'audit';
+  | 'settings';
 
 interface ToastItem {
   id: number;
@@ -108,11 +107,6 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
     title: '系统设置',
     subtitle: '配置 115 媒体库根目录、电影/剧集/动漫/纪录片自动分类映射、Emby 自动刷新与定时巡检。',
   },
-  audit: {
-    group: '运维与系统',
-    title: '代码审查与迁移报告',
-    subtitle: '记录对源仓 saltedfishjun/cloudsub 审查发现的安全、稳定性与一体化归档架构优化项。',
-  },
 };
 
 export default function App() {
@@ -128,6 +122,14 @@ export default function App() {
   const [suspectItems, setSuspectItems] = useState<SuspectItem[]>([]);
   const [ingestedItems, setIngestedItems] = useState<IngestedItem[]>([]);
   const [syncing, setSyncing] = useState(false);
+
+  // Optional Web Panel Password Protection state (active only when CLOUDSUB_WEB_PASSWORD is set)
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [loginPwd, setLoginPwd] = useState('');
+  const [loginErr, setLoginErr] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
 
   const [detailTarget, setDetailTarget] = useState<{
     tmdb_id: number;
@@ -170,13 +172,74 @@ export default function App() {
       setSuspectItems(susp.items || []);
       setIngestedItems(ing.items || []);
     } catch (err) {
+      const status = (err as Error & { status?: number }).status;
+      if (status === 401) {
+        setAuthToken('');
+        setAuthRequired(true);
+        setAuthenticated(false);
+        return;
+      }
       pushToast(`数据加载失败：${(err as Error).message}`, 'error');
     }
   }, [pushToast]);
 
   useEffect(() => {
-    refreshAll();
+    let cancelled = false;
+    apiRequest<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status')
+      .then((res) => {
+        if (cancelled) return;
+        setAuthRequired(Boolean(res.authRequired));
+        setAuthenticated(Boolean(res.authenticated));
+        setAuthChecked(true);
+        if (!res.authRequired || res.authenticated) {
+          void refreshAll();
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAuthChecked(true);
+        setAuthenticated(true);
+        void refreshAll();
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshAll]);
+
+  const handleWebLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginPwd.trim()) {
+      setLoginErr('请输入管理密码');
+      return;
+    }
+    setLoggingIn(true);
+    setLoginErr('');
+    try {
+      const res = await apiRequest<{ ok: boolean; token: string }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ password: loginPwd }),
+      });
+      setAuthToken(res.token || '');
+      setLoginPwd('');
+      setAuthenticated(true);
+      await refreshAll();
+    } catch (err) {
+      setLoginErr((err as Error).message || '登录失败');
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleWebLogout = async () => {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST', body: '{}' });
+    } catch {
+      // ignore
+    }
+    setAuthToken('');
+    setAuthenticated(false);
+    setState(null);
+  };
 
   const subs = state?.subs || [];
   const activeSubsCount = useMemo(
@@ -318,7 +381,6 @@ export default function App() {
         { key: 'sandbox', label: '匹配与分类沙盒', icon: Sliders },
         { key: 'logs', label: '运行日志', icon: ScrollText },
         { key: 'settings', label: '系统设置', icon: Settings },
-        { key: 'audit', label: '代码审查报告', icon: ShieldCheck, count: 6 },
       ],
     },
   ];
@@ -419,6 +481,61 @@ export default function App() {
     </div>
   );
 
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
+        正在加载 CloudSub…
+      </div>
+    );
+  }
+
+  if (authRequired && !authenticated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <form
+          onSubmit={handleWebLogin}
+          className="w-full max-w-sm space-y-5 rounded-2xl border border-slate-200 bg-white p-7 shadow-sm dark:border-slate-800 dark:bg-slate-900"
+        >
+          <div className="flex items-center gap-3">
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-900 text-white dark:bg-sky-600">
+              <Lock className="h-5 w-5" />
+            </span>
+            <div>
+              <h1 className="text-base font-bold tracking-tight">云影订阅 CloudSub</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400">已开启 Web 管理密码保护</p>
+            </div>
+          </div>
+
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">管理密码</span>
+            <input
+              type="password"
+              autoFocus
+              value={loginPwd}
+              onChange={(e) => setLoginPwd(e.target.value)}
+              placeholder="请输入 CLOUDSUB_WEB_PASSWORD"
+              className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </label>
+
+          {loginErr && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300">
+              {loginErr}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loggingIn}
+            className="w-full rounded-lg bg-slate-900 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
+          >
+            {loggingIn ? '验证中…' : '解锁进入控制台'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <aside className="hidden w-64 shrink-0 border-r border-slate-200 bg-white lg:block dark:border-slate-800 dark:bg-slate-900">
@@ -464,6 +581,17 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            {authRequired && authenticated && (
+              <button
+                type="button"
+                onClick={handleWebLogout}
+                title="锁定退出面板"
+                aria-label="锁定退出面板"
+                className="rounded-lg border border-slate-200 bg-white p-2 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setDark((d) => !d)}
@@ -573,6 +701,8 @@ export default function App() {
               onTogglePause={handleTogglePause}
               onSyncLibrary={handleSyncLibrary}
               onGoToRankings={() => setTab('rank')}
+              onRefresh={refreshAll}
+              onToast={pushToast}
             />
           )}
 
@@ -620,8 +750,6 @@ export default function App() {
               onToast={pushToast}
             />
           )}
-
-          {tab === 'audit' && <AuditView />}
         </main>
       </div>
 

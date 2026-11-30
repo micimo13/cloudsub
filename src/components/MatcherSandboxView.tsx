@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, FolderKanban, Play, Trash2, Wrench, XCircle } from 'lucide-react';
+import { CheckCircle2, FolderKanban, GitMerge, Play, Trash2, Wrench, XCircle } from 'lucide-react';
 import { apiRequest, formatDateTime } from '../lib/api';
 import type { ArchiveLedgerEntry, MatcherResult, MediaRegion, Subscription } from '../types/cloudsub';
 
@@ -325,7 +325,7 @@ export function MatcherSandboxView({ subs, onToast, onRefresh }: MatcherSandboxV
               自动分类归档台账与存量整理
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              追溯每次转存后的改名与分类落盘路径，支持一键整理存量文件及清理 115 空目录。
+              追溯每次转存后的改名与分类落盘路径，支持一键整理存量文件、合并 115 重复 (1) 目录及清理空目录。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -346,6 +346,15 @@ export function MatcherSandboxView({ subs, onToast, onRefresh }: MatcherSandboxV
             >
               <FolderKanban className="h-3.5 w-3.5" />
               一键归档存量
+            </button>
+            <button
+              type="button"
+              disabled={busyTool !== null}
+              onClick={() => triggerOp('/api/staging/merge_dupes', {}, '合并重复 (1) 目录')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <GitMerge className="h-3.5 w-3.5" />
+              合并重复 (1) 目录
             </button>
             <button
               type="button"

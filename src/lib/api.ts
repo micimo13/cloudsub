@@ -1,15 +1,36 @@
+let authBearerToken = '';
+
+export function setAuthToken(token: string): void {
+  authBearerToken = token.trim();
+}
+
+export function getAuthToken(): string {
+  return authBearerToken;
+}
+
 export async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((options?.headers as Record<string, string>) || {}),
+  };
+  if (authBearerToken && !headers.Authorization) {
+    headers.Authorization = `Bearer ${authBearerToken}`;
+  }
   const res = await fetch(url, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options?.headers || {}),
-    },
     ...options,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = typeof data?.error === 'string' ? data.error : typeof data?.msg === 'string' ? data.msg : `HTTP ${res.status}`;
-    throw new Error(msg);
+    const msg =
+      typeof data?.error === 'string'
+        ? data.error
+        : typeof data?.msg === 'string'
+          ? data.msg
+          : `HTTP ${res.status}`;
+    const err = new Error(msg) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return data as T;
 }

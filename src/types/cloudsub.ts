@@ -10,6 +10,13 @@ export interface PanCounts {
   by: Record<string, number>;
 }
 
+export interface TmdbSeasonInfo {
+  season_number: number;
+  episode_count: number;
+  name?: string;
+  air_date?: string;
+}
+
 export interface RankingItem {
   tmdb_id: number;
   media_type: MediaType;
@@ -25,6 +32,8 @@ export interface RankingItem {
   runtime?: number;
   seasons?: number;
   episodes?: number;
+  season_map?: TmdbSeasonInfo[];
+  tmdb_status?: string;
   cast?: string[];
   res: PanCounts;
 }
@@ -52,6 +61,10 @@ export interface Subscription {
   have_eps: number;
   missing_eps: number;
   special_eps: number;
+  season_map?: TmdbSeasonInfo[];
+  tmdb_status?: string;
+  skip_rounds?: number;
+  miss_rounds?: number;
   extra_list: string[];
   py: string;
   pyi: string;
@@ -89,7 +102,23 @@ export interface PendingItem {
   reason: string;
   ai_verdict: string;
   state: 'wait' | 'done' | 'ignored' | 'failed';
+  from_staging?: boolean;
+  source_sub_title?: string;
   created_at: number;
+}
+
+export interface DiscoveredSeriesCandidate {
+  rawFolderName: string;
+  cleanedTitle: string;
+  mediaTypeGuess: MediaType;
+  fileCount: number;
+  relationReason: string;
+  sourceSubId: number;
+  sourceSubTitle: string;
+  cloud: CloudKind;
+  shareUrl: string;
+  sharePw: string;
+  fromStaging: boolean;
 }
 
 export interface SuspectItem {
@@ -221,7 +250,11 @@ export interface SafeConfig {
   strm_base_url: string;
   strm_redirect_mode: '302' | 'proxy';
   strm_cache_min: number;
+  strm_prune_orphans: boolean;
+  strm_sync_subtitles: boolean;
+  strm_delete_cloud_on_missing: boolean;
   strm_count?: number;
+  upgrade_delete_old: boolean;
   tmdb_base: string;
   pansou_url: string;
   exclude_words: string;
@@ -239,6 +272,7 @@ export interface SafeConfig {
   job_audit_min: number;
   job_clean_empty_min: number;
   job_emby_sync_min: number;
+  job_strm_sync_hours: number;
   job_daily_at: string;
   job_ai_review_min: number;
   job_lookback_min: number;
@@ -246,6 +280,10 @@ export interface SafeConfig {
   has_115cookie: boolean;
   p115_login_app: string;
   p115_uid_masked: string;
+  checkin_115_enable: boolean;
+  checkin_115_at: string;
+  checkin_115_last_date: string;
+  checkin_115_last_msg: string;
   has_ali: boolean;
   has_tmdb_key: boolean;
   has_emby_key: boolean;
@@ -253,6 +291,7 @@ export interface SafeConfig {
   has_wecom_secret: boolean;
   ext_token_count: number;
   ali_auth_circuit_open: boolean;
+  web_auth_enabled?: boolean;
   db_path?: string;
 }
 
@@ -321,6 +360,7 @@ export interface MatcherResult {
   season: number;
   episode: string | null;
   is_special: boolean;
+  mapped_from_absolute?: number;
   tags: Record<string, string[]>;
   tag_string: string;
   category: MediaCategory;
@@ -342,6 +382,14 @@ export interface AuditFinding {
   issue_summary: string;
   remediation: string;
   status: 'fixed' | 'mitigated';
+}
+
+export interface DiagnosticCheckItem {
+  key: string;
+  label: string;
+  status: 'ok' | 'warn' | 'error' | 'unconfigured';
+  detail: string;
+  latencyMs?: number;
 }
 
 export interface AppStatePayload {
