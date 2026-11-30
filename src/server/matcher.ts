@@ -274,8 +274,16 @@ export function computeQualityRank(tags: Record<string, string[]>): number {
   return Math.min(100, rank);
 }
 
-const ANIME_TEXT_HINT_RE =
-  /(国漫|动漫|动画版?|番剧|年番|3D动画|玄幻动画|修仙动画|剧场版动画|\bOVA\b|\bOAD\b|animation|donghua|anime)/i;
+export const ANIME_TEXT_HINT_RE =
+  /(国漫|动漫版?|动画版?|番剧|年番|3D动画|2D动画|玄幻动画|修仙动画|剧场版动画|日漫|新番|\bOVA\b|\bOAD\b|animation|donghua|anime)/i;
+
+export const LIVE_ACTION_RESOURCE_HINT_RE =
+  /(真人版?|电视剧版?|国产剧|大陆剧|内地剧|陆剧|国剧|古装剧|现代剧|都市剧|言情剧|甜宠剧|权谋剧|悬疑剧|仙侠剧|武侠剧|轻喜剧|偶像剧|网剧|剧版|连续剧|短剧|微短剧|竖屏短?剧|TV剧|日剧|韩剧|美剧|英剧|港剧|台剧|泰剧|真人电影|影版|主演|领衔主演|执导|电视剧)/i;
+
+export const SHORT_DRAMA_HINT_RE = /(短剧|微短剧|竖屏短?剧|动态漫|漫剧|有声漫)/i;
+
+export const MULTI_SEASON_HINT_RE =
+  /(第\s*[2-9二三四五六七八九十]\s*[季部]|S0?[2-9]|S1\d|Season\s*[2-9]|年番|全\s*[2-9]\s*季|[12]\s*[-~至到]\s*[2-9]\s*季|全季|多季|全系列|系列合集)/i;
 
 const KNOWN_DONGHUA_RE =
   /(凡人修仙传|斗破苍穹|斗罗大陆|完美世界|吞噬星空|遮天|仙逆|神印王座|沧元图|师兄啊师兄|牧神记|剑来|一念永恒|武动乾坤|星辰变|画江湖|不良人|一人之下|狐妖小红娘|雾山五行|灵笼|刺客伍六七|时光代理人|镇魂街|全职高手|魔道祖师|天官赐福|罗小黑|百炼成神|永生|炼气十万年|斩神|大主宰|西行纪|逆天邪神|眷思量|长歌行动画|诛仙动画|成何体统|诡秘之主动画)/i;
@@ -357,12 +365,20 @@ export function classifyMediaCategory(params: {
     documentary: '纪录片',
   };
 
-  const combinedText = `${params.title || ''} ${params.alias || ''} ${params.note || ''} ${params.overview || ''}`;
+  const titleAliasText = `${params.title || ''} ${params.alias || ''}`.trim();
+  const metaText = `${titleAliasText} ${params.overview || ''}`.trim();
+  const combinedText = `${metaText} ${params.note || ''}`.trim();
   const hasDoc = genres.some((g) => /纪录|documentary/i.test(g));
+  const hasExplicitAnimeGenre = genres.some((g) => /动画|动漫|番剧|国漫|animation|anime/i.test(g));
+
+  // When authoritative TMDB genres are present, never let KNOWN_DONGHUA_RE or candidate note
+  // override live-action adaptations sharing the same IP title (e.g., 成何体统 / 凡人修仙传 / 斗破苍穹).
   const hasAnime =
-    genres.some((g) => /动画|动漫|番剧|国漫|animation|anime/i.test(g)) ||
-    ANIME_TEXT_HINT_RE.test(combinedText) ||
-    KNOWN_DONGHUA_RE.test(combinedText);
+    genres.length > 0
+      ? hasExplicitAnimeGenre ||
+        (ANIME_TEXT_HINT_RE.test(titleAliasText) && !LIVE_ACTION_RESOURCE_HINT_RE.test(titleAliasText))
+      : ANIME_TEXT_HINT_RE.test(combinedText) ||
+        (KNOWN_DONGHUA_RE.test(metaText) && !LIVE_ACTION_RESOURCE_HINT_RE.test(combinedText));
 
   const chosenCategory: MediaCategory =
     params.categoryOverride && ['电影', '剧集', '动漫', '纪录片'].includes(params.categoryOverride)
@@ -747,12 +763,93 @@ export function evaluateMatchAndNaming(params: {
 
   const yearMatch = note.match(/\b(19\d{2}|20\d{2})\b/);
   const noteYear = yearMatch ? yearMatch[1] : '';
-  const yearMismatch = Boolean(yearStrict && subYear && noteYear && noteYear !== subYear);
+  const subYearNum = parseInt(subYear || '', 10);
+  const noteYearNum = parseInt(noteYear || '', 10);
+  const hasBothYears = Number.isFinite(subYearNum) && Number.isFinite(noteYearNum);
+  const yearDiff = hasBothYears ? noteYearNum - subYearNum : 0;
+
+  // Authoritative subscription category from TMDB/subscription metadata ONLY (never polluted by candidate note)
+  const { category, categoryFolder, subCategory } = classifyMediaCategory({
+    mediaType,
+    genres,
+    region,
+    categoryDirs,
+    categoryOverride,
+    title: subTitle,
+    alias,
+    overview,
+  });
+
+  const isAnimeSub = category === '动漫';
+  const isLiveActionTvSub = category === '剧集';
+  const isMovieSub = category === '电影';
+  const subMetaText = `${subTitle} ${alias} ${overview}`;
+  const subAllowsShortDrama = SHORT_DRAMA_HINT_RE.test(subMetaText);
+
+  const noteHasLiveAction = LIVE_ACTION_RESOURCE_HINT_RE.test(note);
+  const noteHasAnime = ANIME_TEXT_HINT_RE.test(note);
+  const noteHasShortDrama = SHORT_DRAMA_HINT_RE.test(note);
+  const noteHasMultiSeason = MULTI_SEASON_HINT_RE.test(note);
+
+  let formatConflict = '';
+  let formatSuspicious = '';
+
+  if (noteHasShortDrama && !subAllowsShortDrama) {
+    formatConflict = '候选为短剧/微短剧/动态漫，与正片订阅不符';
+  } else if (isAnimeSub && noteHasLiveAction && !noteHasAnime) {
+    formatConflict = '订阅为动漫，候选标注为真人剧/电视剧';
+  } else if ((isLiveActionTvSub || isMovieSub) && noteHasAnime && !noteHasLiveAction) {
+    formatConflict = '订阅为真人剧集/电影，候选标注为动漫/动画版';
+  } else if ((isAnimeSub || isLiveActionTvSub || isMovieSub) && noteHasLiveAction && noteHasAnime) {
+    formatSuspicious = '候选同时包含动漫与真人剧字样（疑似混包），需人工确认';
+  }
+
+  // Cross-year adaptation guard: catches unlabeled live-action remakes sharing the same IP title
+  // e.g., 成何体统 (2024 动漫) vs 成何体统 (2026 真人剧), 凡人修仙传 (2020 动漫) vs (2025 真人剧)
+  let yearMismatch = Boolean(yearStrict && subYear && noteYear && noteYear !== subYear);
+  let yearAdaptationNote = '';
+  if (!yearMismatch && !formatConflict && hasBothYears && yearDiff !== 0) {
+    if (isAnimeSub && !noteHasAnime && !noteHasMultiSeason) {
+      if (yearDiff < 0 || yearDiff >= 2) {
+        yearMismatch = true;
+        yearAdaptationNote = `订阅为 ${subYear} 动漫，候选标注 ${noteYear} 且无动漫/续季标识，疑似同名真人剧或不同版本`;
+      } else if (yearDiff === 1) {
+        formatSuspicious =
+          formatSuspicious || `订阅为 ${subYear} 动漫，候选标注 ${noteYear} 且无动漫/续季标识，已转入待确认`;
+      }
+    } else if (isLiveActionTvSub && Math.abs(yearDiff) >= 2 && !noteHasMultiSeason) {
+      yearMismatch = true;
+      yearAdaptationNote = `订阅为 ${subYear} 剧集，候选标注 ${noteYear} 且无多季标识，疑似同名动漫或翻拍版`;
+    } else if (isMovieSub && Math.abs(yearDiff) >= 2) {
+      yearMismatch = true;
+      yearAdaptationNote = `电影年份相差 ≥2 年（订阅 ${subYear} vs 候选 ${noteYear}），疑似同名不同版本`;
+    }
+  }
+
+  // Episode-count upper bound sanity check for finite seasonal anime against unlabeled live-action packs
+  // e.g., 24-ep anime 成何体统 vs unlabeled "成何体统 4K 全32集" live-action drama
+  if (!formatConflict && !yearMismatch && isAnimeSub && !noteHasAnime && !noteHasMultiSeason && seasonMap?.length) {
+    const regularSeasons = seasonMap.filter((s) => s.season_number >= 1 && s.episode_count > 0);
+    const totalExpectedEps = regularSeasons.reduce((acc, s) => acc + s.episode_count, 0);
+    if (totalExpectedEps >= 6 && totalExpectedEps <= 60) {
+      const completePackMatch = note.match(/(?:全|完结\s*)\s*第?\s*(\d{1,3})\s*[集话]/i);
+      if (completePackMatch) {
+        const packEps = parseInt(completePackMatch[1], 10);
+        if (Number.isFinite(packEps) && packEps >= totalExpectedEps + 6) {
+          formatSuspicious =
+            formatSuspicious ||
+            `候选标注全 ${packEps} 集（超出动漫订阅 ${totalExpectedEps} 集）且无动漫标识，疑似同名真人剧`;
+        }
+      }
+    }
+  }
 
   let finalScore = bestSim;
   if (hitNoise) finalScore = Math.min(finalScore, 0.15);
+  if (formatConflict) finalScore = Math.min(finalScore, 0.12);
   if (missingInc) finalScore = Math.min(finalScore, 0.35);
-  if (yearMismatch) finalScore = Math.max(0, finalScore - 0.32);
+  if (yearMismatch) finalScore = Math.min(Math.max(0, finalScore - 0.38), 0.45);
+  if (formatSuspicious) finalScore = Math.min(finalScore, Math.max(0.55, minScore - 0.06));
   if (subYear && noteYear === subYear) finalScore = Math.min(1, finalScore + 0.05);
   finalScore = Math.round(finalScore * 100) / 100;
 
@@ -790,18 +887,6 @@ export function evaluateMatchAndNaming(params: {
   }
   formattedFile += `.${cleanExt}`;
 
-  const { category, categoryFolder, subCategory } = classifyMediaCategory({
-    mediaType,
-    genres,
-    region,
-    categoryDirs,
-    categoryOverride,
-    title: subTitle,
-    alias,
-    note,
-    overview,
-  });
-
   const cleanRoot = libraryRootPath.replace(/\/+$/, '') || '根目录/媒体库';
   const archiveSegments = [cleanRoot, categoryFolder, subCategory, formattedDir];
   if (seasonDir) archiveSegments.push(seasonDir);
@@ -810,9 +895,15 @@ export function evaluateMatchAndNaming(params: {
 
   const gates: MatcherGate[] = [
     {
-      name: '1. 噪声与排除词过滤',
-      passed: !hitNoise,
-      detail: hitNoise ? `命中排除/噪声词「${hitNoise}」` : '未命中预告、枪版或排除词',
+      name: '1. 噪声与类型冲突过滤',
+      passed: !hitNoise && !formatConflict,
+      detail: hitNoise
+        ? `命中排除/噪声词「${hitNoise}」`
+        : formatConflict
+          ? formatConflict
+          : formatSuspicious
+            ? formatSuspicious
+            : `未命中噪声词，且与「${category}」类型无冲突`,
     },
     {
       name: '2. 必含词校验',
@@ -827,13 +918,15 @@ export function evaluateMatchAndNaming(params: {
         : `最佳匹配「${matchedBy}」，相似度 ${(bestSim * 100).toFixed(0)}%`,
     },
     {
-      name: '4. 年份核验',
+      name: '4. 年份与版本核验',
       passed: !yearMismatch,
-      detail: yearMismatch
-        ? `严格年份模式不匹配（订阅 ${subYear} vs 资源 ${noteYear}）`
-        : noteYear
-          ? `资源年份 ${noteYear} 与订阅一致`
-          : '资源未标注年份，按剧集宽松放行',
+      detail: yearAdaptationNote
+        ? yearAdaptationNote
+        : yearMismatch
+          ? `严格年份模式不匹配（订阅 ${subYear} vs 资源 ${noteYear}）`
+          : noteYear
+            ? `资源年份 ${noteYear} 与订阅兼容`
+            : '资源未标注年份，按剧集宽松放行',
     },
     {
       name: '5. 规范改名与分类路由',
@@ -850,9 +943,9 @@ export function evaluateMatchAndNaming(params: {
   ];
 
   let verdict: MatcherResult['verdict'] = 'rejected';
-  if (!hitNoise && !missingInc && !yearMismatch && finalScore >= minScore) {
+  if (!hitNoise && !formatConflict && !formatSuspicious && !missingInc && !yearMismatch && finalScore >= minScore) {
     verdict = 'auto_transfer';
-  } else if (!hitNoise && finalScore >= minScore - 0.14) {
+  } else if (!hitNoise && !formatConflict && !yearMismatch && finalScore >= minScore - 0.14) {
     verdict = 'pending_review';
   }
 
@@ -1132,6 +1225,7 @@ export interface ShareOwnershipSubRef {
   year?: string;
   status: SubStatus;
   mediaType: MediaType;
+  category?: MediaCategory;
 }
 
 export type ShareVideoDecision =
@@ -1158,13 +1252,65 @@ export interface ShareOwnershipAnalysis {
   }>;
 }
 
+function hasShareEntryFormatOrYearConflict(
+  sampleText: string,
+  sub: ShareOwnershipSubRef
+): boolean {
+  const text = String(sampleText || '');
+  if (!text) return false;
+  const subAllowsShortDrama = SHORT_DRAMA_HINT_RE.test(`${sub.title} ${sub.alias || ''}`);
+  if (SHORT_DRAMA_HINT_RE.test(text) && !subAllowsShortDrama) return true;
+
+  const hasLiveAction = LIVE_ACTION_RESOURCE_HINT_RE.test(text);
+  const hasAnime = ANIME_TEXT_HINT_RE.test(text);
+  const hasMultiSeason = MULTI_SEASON_HINT_RE.test(text);
+
+  if (sub.category === '动漫') {
+    if (hasLiveAction && !hasAnime) return true;
+    const ym = text.match(/\b(19\d{2}|20\d{2})\b/);
+    const subY = parseInt(sub.year || '', 10);
+    const entY = ym ? parseInt(ym[1], 10) : NaN;
+    if (Number.isFinite(subY) && Number.isFinite(entY) && !hasAnime && !hasMultiSeason) {
+      if (entY < subY || entY - subY >= 2) return true;
+    }
+  } else if (sub.category === '剧集' || sub.category === '电影') {
+    if (hasAnime && !hasLiveAction) return true;
+    const ym = text.match(/\b(19\d{2}|20\d{2})\b/);
+    const subY = parseInt(sub.year || '', 10);
+    const entY = ym ? parseInt(ym[1], 10) : NaN;
+    if (Number.isFinite(subY) && Number.isFinite(entY) && !hasMultiSeason) {
+      if (Math.abs(entY - subY) >= 2) return true;
+    }
+  }
+  return false;
+}
+
+function scoreOtherSubForEntry(
+  sampleText: string,
+  sub: ShareOwnershipSubRef,
+  customReplaceRules: Array<[string, string]>
+): number {
+  let sim = computeTitleSimilarityFast(sampleText, sub.title, sub.alias || '', customReplaceRules);
+  if (sim < 0.65) return sim;
+  if (hasShareEntryFormatOrYearConflict(sampleText, sub)) {
+    return Math.max(0, sim - 0.55);
+  }
+  const hasLiveAction = LIVE_ACTION_RESOURCE_HINT_RE.test(sampleText);
+  const hasAnime = ANIME_TEXT_HINT_RE.test(sampleText);
+  if (sub.category === '动漫' && hasAnime && !hasLiveAction) sim += 0.14;
+  if ((sub.category === '剧集' || sub.category === '电影') && hasLiveAction && !hasAnime) sim += 0.14;
+  const ym = sampleText.match(/\b(19\d{2}|20\d{2})\b/);
+  if (ym && sub.year && ym[1] === sub.year) sim += 0.1;
+  return Math.min(1.2, sim);
+}
+
 /**
  * Analyzes unpacked videos from a single PanSou share (115 or Aliyun) to:
  * 1) Keep videos belonging to the target subscription
  * 2) Route subfolder shows matching ANOTHER active subscription directly to that subscription
  * 3) Hold & report companion/franchise/theatrical movie subfolders (e.g. 吞噬星空/🩸落大🦌)
  *    for user subscription confirmation instead of mis-archiving them
- * 4) Exclude unsubscribed unrelated shows in multi-show bundles so they never pollute the target library
+ * 4) Exclude unsubscribed unrelated shows or format/adaptation conflicts (e.g. live-action TV inside an anime sub)
  */
 export function analyzeShareVideoOwnership(params: {
   entries: ShareVideoOwnershipInput[];
@@ -1215,7 +1361,7 @@ export function analyzeShareVideoOwnership(params: {
       let bestOtherSim = 0;
       if (rawFolder) {
         for (const os of otherSubs) {
-          const sim = computeTitleSimilarityFast(rawFolder, os.title, os.alias || '', customReplaceRules);
+          const sim = scoreOtherSubForEntry(rawFolder, os, customReplaceRules);
           if (sim > bestOtherSim) {
             bestOtherSim = sim;
             bestOtherSub = os;
@@ -1255,25 +1401,69 @@ export function analyzeShareVideoOwnership(params: {
 
   const nonRootBuckets = Array.from(buckets.values()).filter((b) => b.rawFolder !== '');
   const hasTargetBucket = nonRootBuckets.some(
-    (b) => b.targetSim >= 0.65 && !b.isCompanionMovieSubfolder
+    (b) =>
+      b.targetSim >= 0.65 &&
+      !b.isCompanionMovieSubfolder &&
+      !hasShareEntryFormatOrYearConflict(b.rawFolder, targetSub)
   );
   const isMultiShowBundle = nonRootBuckets.length >= 2;
 
   const excludedFoldersSet = new Set<string>();
   const discoveredGroups: ShareOwnershipAnalysis['discoveredGroups'] = [];
 
+  const resolveKeepOrFormatFilter = (bucket: FolderBucket) => {
+    for (const e of bucket.entries) {
+      const fullPathText = [...e.relFolders, e.fileName].join(' ');
+      if (hasShareEntryFormatOrYearConflict(fullPathText, targetSub)) {
+        // Check if another active subscription cleanly matches this conflicting format/year (e.g. user subscribed to both anime & drama)
+        let altSub: ShareOwnershipSubRef | null = null;
+        let altSim = 0;
+        for (const os of otherSubs) {
+          if (os.status !== 'active') continue;
+          const sim = scoreOtherSubForEntry(fullPathText, os, customReplaceRules);
+          if (sim > altSim) {
+            altSim = sim;
+            altSub = os;
+          }
+        }
+        if (altSub && altSim >= 0.78) {
+          decisions.set(e.id, {
+            action: 'route_other_sub',
+            matchedSubId: altSub.id,
+            matchedTitle: altSub.title,
+          });
+        } else {
+          const label = bucket.rawFolder || e.fileName;
+          excludedFoldersSet.add(label);
+          decisions.set(e.id, {
+            action: 'exclude_unrelated',
+            rawFolderName: label,
+            cleanedTitle: bucket.cleanedTitle || e.fileName,
+          });
+        }
+      } else {
+        decisions.set(e.id, { action: 'keep_target' });
+      }
+    }
+  };
+
   for (const bucket of buckets.values()) {
-    // 1. Root-level files with no subfolder -> always keep for target
+    // 1. Root-level files with no subfolder -> still check format/year conflict before keeping
     if (!bucket.rawFolder) {
-      for (const e of bucket.entries) decisions.set(e.id, { action: 'keep_target' });
+      resolveKeepOrFormatFilter(bucket);
       continue;
     }
 
-    // 2. Matches ANOTHER existing subscription strongly (including companion movie if already subscribed!)
+    const bucketFormatConflict = hasShareEntryFormatOrYearConflict(
+      `${bucket.parentShowFolder} ${bucket.rawFolder}`,
+      targetSub
+    );
+
+    // 2. Matches ANOTHER existing subscription strongly (including same-title different-format sub!)
     if (
       bucket.bestOtherSub &&
       bucket.bestOtherSim >= 0.78 &&
-      (bucket.bestOtherSim >= bucket.targetSim + 0.14 || bucket.isCompanionMovieSubfolder)
+      (bucket.bestOtherSim >= bucket.targetSim + 0.14 || bucket.isCompanionMovieSubfolder || bucketFormatConflict)
     ) {
       if (bucket.bestOtherSub.status === 'active') {
         for (const e of bucket.entries) {
@@ -1292,6 +1482,19 @@ export function analyzeShareVideoOwnership(params: {
             cleanedTitle: bucket.cleanedTitle,
           });
         }
+      }
+      continue;
+    }
+
+    // 2.5 Hard-exclude folders whose format/year explicitly conflicts with targetSub (e.g. live-action TV folder in anime sub)
+    if (bucketFormatConflict) {
+      excludedFoldersSet.add(bucket.rawFolder);
+      for (const e of bucket.entries) {
+        decisions.set(e.id, {
+          action: 'exclude_unrelated',
+          rawFolderName: bucket.rawFolder,
+          cleanedTitle: bucket.cleanedTitle,
+        });
       }
       continue;
     }
@@ -1361,10 +1564,8 @@ export function analyzeShareVideoOwnership(params: {
       continue;
     }
 
-    // 5. Default: keep for target subscription (preserves single-show shares with abbreviated folder names)
-    for (const e of bucket.entries) {
-      decisions.set(e.id, { action: 'keep_target' });
-    }
+    // 5. Default: keep for target subscription after per-file format/year sanity check
+    resolveKeepOrFormatFilter(bucket);
   }
 
   return {

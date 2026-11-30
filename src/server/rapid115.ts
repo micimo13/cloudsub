@@ -35,7 +35,19 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const CRC_SALT = Buffer.from('^j>WD3Kr?J2gLFjD4W2y@', 'ascii');
 const MD5_SALT = Buffer.from('Qclm8MGWUv59TnrR0XPg', 'ascii');
 
-// 115 Upload v4.0 uncompressed secp224r1 server public key (57 bytes)
+// 115 Upload v4.0 pre-derived verified secp224r1 ECDH public key & shared AES key/IV (from p115cipher)
+const P115_STATIC_PUBKEY = Buffer.from([
+  0x1d, 0x03, 0x0e, 0x80, 0xa1, 0x78, 0xdc, 0xee, 0xce, 0xcd, 0xa3, 0x77, 0xde, 0x12, 0x8d,
+  0x8e, 0xd9, 0xdd, 0xcf, 0x55, 0xae, 0x61, 0xed, 0x46, 0xea, 0x12, 0x1a, 0x1c, 0xfc, 0x81,
+]);
+const P115_STATIC_AES_KEY = Buffer.from([
+  0xfb, 0x1a, 0x19, 0xd6, 0x52, 0xf5, 0xaa, 0xf7, 0xbc, 0x65, 0x1d, 0x0f, 0x69, 0xbf, 0x42, 0x2f,
+]);
+const P115_STATIC_AES_IV = Buffer.from([
+  0x69, 0xbf, 0x42, 0x2f, 0x49, 0x96, 0x05, 0x50, 0xa0, 0xad, 0x44, 0xec, 0x34, 0x46, 0xcb, 0x4c,
+]);
+
+// 115 Upload v4.0 uncompressed secp224r1 server public key (57 bytes, kept for optional dynamic ECDH)
 const REMOTE_PUBKEY_115 = Buffer.from([
   0x04,
   0x57, 0xa2, 0x92, 0x57, 0xcd, 0x23, 0x20, 0xe5, 0xd6, 0xd1, 0x43, 0x32, 0x2f, 0xa4,
@@ -122,14 +134,21 @@ export class P115EcdhCipher {
   private readonly aesKey: Buffer;
   private readonly aesIv: Buffer;
 
-  constructor() {
-    const ecdh = crypto.createECDH('secp224r1');
-    ecdh.generateKeys();
-    const clientPub = ecdh.getPublicKey(null, 'compressed'); // 29 bytes
-    this.pubWithLen = Buffer.concat([Buffer.from([clientPub.length]), clientPub]); // 30 bytes
-    const secret = ecdh.computeSecret(REMOTE_PUBKEY_115); // 28 bytes
-    this.aesKey = secret.subarray(0, 16);
-    this.aesIv = secret.subarray(secret.length - 16);
+  constructor(options?: { dynamicKey?: boolean }) {
+    if (options?.dynamicKey) {
+      const ecdh = crypto.createECDH('secp224r1');
+      ecdh.generateKeys();
+      const clientPub = ecdh.getPublicKey(null, 'compressed'); // 29 bytes
+      this.pubWithLen = Buffer.concat([Buffer.from([clientPub.length]), clientPub]); // 30 bytes
+      const secret = ecdh.computeSecret(REMOTE_PUBKEY_115); // 28 bytes
+      this.aesKey = secret.subarray(0, 16);
+      this.aesIv = secret.subarray(secret.length - 16);
+    } else {
+      // Exact verified p115cipher static ECDH keypair (zero OpenSSL curve quirks across Docker/Alpine builds)
+      this.pubWithLen = P115_STATIC_PUBKEY;
+      this.aesKey = P115_STATIC_AES_KEY;
+      this.aesIv = P115_STATIC_AES_IV;
+    }
   }
 
   encodeToken(timestamp: number): string {
@@ -148,12 +167,17 @@ export class P115EcdhCipher {
   }
 
   encrypt(plain: Buffer): Buffer {
+    // Matches p115cipher/util.py::_pad exactly: pad only when len % 16 != 0
+    const padSize = -plain.length & 15;
+    const padded = padSize > 0 ? Buffer.concat([plain, Buffer.alloc(padSize, padSize)]) : plain;
     const cipher = crypto.createCipheriv('aes-128-cbc', this.aesKey, this.aesIv);
-    return Buffer.concat([cipher.update(plain), cipher.final()]);
+    cipher.setAutoPadding(false);
+    return Buffer.concat([cipher.update(padded), cipher.final()]);
   }
 
   decrypt(raw: Buffer): Buffer {
-    const aligned = raw.subarray(0, raw.length & -16);
+    const aligned = raw.subarray(0, raw.length - (raw.length % 16));
+    if (aligned.length === 0) return Buffer.alloc(0);
     const decipher = crypto.createDecipheriv('aes-128-cbc', this.aesKey, this.aesIv);
     decipher.setAutoPadding(false);
     let decrypted = Buffer.concat([decipher.update(aligned), decipher.final()]);
@@ -189,8 +213,7 @@ export async function get115UploadInfoReal(
     const res = await fetch('https://proapi.115.com/app/uploadinfo', {
       headers: {
         Cookie: clean,
-        'User-Agent': UA_115,
-        Referer: 'https://115.com/',
+        'User-Agent': `Mozilla/5.0 115Browser/${APP_VER_115}`,
       },
       signal: AbortSignal.timeout(15000),
     });
@@ -271,7 +294,9 @@ export function build115InitUploadSignedForm(params: {
     ['t', String(t)],
     ['target', target],
     ['token', token],
+    ['topupload', 'true'],
     ['userid', params.userId],
+    ['userkey', params.userKey],
   ];
   const entries = rawEntries
     .filter(([, v]) => v !== '')
@@ -647,7 +672,9 @@ async function listAliShareVideosReal(params: {
 // ============================================================================
 const ALI_APP_ID = '5dde4e1bdf9e4966b387ba58f4b3fdc3';
 const ALI_CANARY = 'client=web,app=adrive,version=v4.9.0';
+const ALI_ANDROID_CANARY = 'client=Android,app=adrive,version=v5.8.0';
 const ALI_API_BASE = 'https://api.alipan.com';
+const ALI_LEGACY_API_BASE = 'https://api.aliyundrive.com';
 const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const SECP256K1_HALF_N = SECP256K1_N >> 1n;
 
@@ -899,6 +926,15 @@ async function getAliFileMetaReal(params: {
   };
 }
 
+function buildAliAndroidClientHeaders(accessToken: string): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${accessToken}`,
+    'User-Agent': UA_WEB,
+    'x-canary': ALI_ANDROID_CANARY,
+  };
+}
+
 async function getAliDownloadUrlReal(params: {
   accessToken: string;
   driveId: string;
@@ -910,8 +946,39 @@ async function getAliDownloadUrlReal(params: {
   punishFlag?: number;
 }): Promise<{ ok: boolean; url?: string; session?: AliDeviceSession | null; rateLimited?: boolean; error?: string }> {
   let activeSession = params.session || null;
+  let effectiveDriveId = params.driveId.trim();
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // Resolve default drive_id via Android client mode if missing (matches verified ali_to_115_rapid.py)
+  if (!effectiveDriveId) {
+    const userReq = await aliFetchJsonGuarded<{
+      default_drive_id?: string;
+      resource_drive_id?: string;
+    }>(`${ALI_LEGACY_API_BASE}/v2/user/get`, {
+      method: 'POST',
+      headers: buildAliAndroidClientHeaders(params.accessToken),
+      body: '{}',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!userReq.ok) {
+      if (userReq.rateLimited) {
+        return { ok: false, session: activeSession, rateLimited: true, error: userReq.error };
+      }
+    } else {
+      effectiveDriveId = String(
+        userReq.json?.default_drive_id || userReq.json?.resource_drive_id || ''
+      ).trim();
+    }
+  }
+
+  let lastDiag = '';
+
+  // 1. Primary (VERIFIED WORKING): Android client-mode headers (x-canary: client=Android,app=adrive,version=v5.8.0)
+  //    without secp256k1 web signature — returns full signed CDN URL for Range sign_check!
+  const androidEndpoints = [
+    `${ALI_LEGACY_API_BASE}/v2/file/get_download_url`,
+    `${ALI_API_BASE}/v2/file/get_download_url`,
+  ];
+  for (const endpoint of androidEndpoints) {
     const req = await aliFetchJsonGuarded<{
       url?: string;
       cdn_url?: string;
@@ -921,56 +988,31 @@ async function getAliDownloadUrlReal(params: {
       message?: string;
       punish_flag?: number;
     }>(
-      `${ALI_API_BASE}/v2/file/get_download_url`,
+      endpoint,
       {
         method: 'POST',
-        headers: buildAliSignedHeaders(params.accessToken, activeSession),
+        headers: buildAliAndroidClientHeaders(params.accessToken),
         body: JSON.stringify({
-          drive_id: params.driveId,
+          drive_id: effectiveDriveId,
           file_id: params.fileId,
-          expire_sec: 900,
         }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(20000),
       },
-      { minGapMs: 650 }
+      { minGapMs: 550 }
     );
 
     if (!req.ok) {
-      return { ok: false, session: activeSession, rateLimited: req.rateLimited, error: req.error };
+      if (req.rateLimited) {
+        return { ok: false, session: activeSession, rateLimited: true, error: req.error };
+      }
+      lastDiag = req.error;
+      continue;
     }
 
     const json = req.json;
-    const isOkHttp = req.status >= 200 && req.status < 300;
-    const errCode = String(json?.code || '');
-    const needsSessionRefresh =
-      attempt === 0 &&
-      Boolean(params.userId) &&
-      (req.status === 401 ||
-        req.status === 403 ||
-        errCode.includes('Signature') ||
-        errCode.includes('Device') ||
-        (isOkHttp && !json?.url && !json?.cdn_url && !json?.download_url && !json?.internal_url));
-
-    if (needsSessionRefresh) {
-      const recreated = await ensureAliDeviceSessionReal({
-        accessToken: params.accessToken,
-        userId: params.userId!,
-        deviceId: params.deviceId || '',
-        forceRecreate: true,
-      });
-      if (recreated.rateLimited) {
-        return { ok: false, session: activeSession, rateLimited: true, error: recreated.error };
-      }
-      if (recreated.ok && recreated.session) {
-        activeSession = recreated.session;
-        continue;
-      }
-    }
-
     const candidateUrl = String(
-      json?.url || json?.cdn_url || json?.download_url || json?.internal_url || params.fallbackUrl || ''
+      json?.url || json?.cdn_url || json?.download_url || json?.internal_url || ''
     ).trim();
-
     if (candidateUrl) {
       const urlCheck = validateServiceUrl(candidateUrl, { allowLan: false });
       if (!urlCheck.ok) {
@@ -988,15 +1030,68 @@ async function getAliDownloadUrlReal(params: {
       };
     }
 
-    const diagDetail = json?.message || errCode || (json ? `keys=${Object.keys(json).slice(0, 6).join(',')}` : 'empty');
+    lastDiag =
+      json?.message ||
+      String(json?.code || '') ||
+      (json ? `HTTP ${req.status} keys=${Object.keys(json).slice(0, 6).join(',')}` : `HTTP ${req.status} empty`);
+  }
+
+  // 2. Fallback: metadata download_url if already returned by v2/file/get
+  if (params.fallbackUrl) {
+    const urlCheck = validateServiceUrl(params.fallbackUrl, { allowLan: false });
+    if (urlCheck.ok) {
+      return { ok: true, url: params.fallbackUrl, session: activeSession };
+    }
+  }
+
+  // 3. Final fallback: web secp256k1 signed session
+  const webReq = await aliFetchJsonGuarded<{
+    url?: string;
+    cdn_url?: string;
+    download_url?: string;
+    internal_url?: string;
+    code?: string;
+    message?: string;
+    punish_flag?: number;
+  }>(
+    `${ALI_API_BASE}/v2/file/get_download_url`,
+    {
+      method: 'POST',
+      headers: buildAliSignedHeaders(params.accessToken, activeSession),
+      body: JSON.stringify({
+        drive_id: effectiveDriveId,
+        file_id: params.fileId,
+        expire_sec: 900,
+      }),
+      signal: AbortSignal.timeout(15000),
+    },
+    { minGapMs: 650 }
+  );
+  if (!webReq.ok) {
+    if (webReq.rateLimited) {
+      return { ok: false, session: activeSession, rateLimited: true, error: webReq.error };
+    }
     return {
       ok: false,
       session: activeSession,
-      error: `获取阿里云盘直链失败 (HTTP ${req.status}, ${diagDetail})`,
+      error: `获取阿里云盘直链失败（客户端态与 Web 态均返回空直链：${lastDiag || webReq.error || 'empty'}）`,
     };
   }
+  const webUrl = String(
+    webReq.json?.url || webReq.json?.cdn_url || webReq.json?.download_url || webReq.json?.internal_url || ''
+  ).trim();
+  if (webUrl) {
+    const urlCheck = validateServiceUrl(webUrl, { allowLan: false });
+    if (urlCheck.ok) {
+      return { ok: true, url: webUrl, session: activeSession };
+    }
+  }
 
-  return { ok: false, session: activeSession, error: '获取阿里云盘直链重试失败' };
+  return {
+    ok: false,
+    session: activeSession,
+    error: `获取阿里云盘直链失败（客户端态与 Web 态均返回空直链：${lastDiag || webReq.json?.message || 'empty'}）`,
+  };
 }
 
 export async function deleteAliFilePermanentlyReal(params: {
@@ -1374,7 +1469,18 @@ export async function aliShareRapidTransferTo115Real(params: {
     };
   }
 
-  // 4. Multi-show share ownership filtering before copying into Aliyun temp
+  const cls = classifyMediaCategory({
+    mediaType: params.mediaType,
+    genres: params.genres,
+    region: params.region,
+    categoryDirs: params.categoryDirs,
+    categoryOverride: params.categoryOverride,
+    title: params.title,
+    alias: params.alias,
+    overview: params.overview,
+  });
+
+  // 4. Multi-show & format-conflict share ownership filtering before copying into Aliyun temp
   const ownership = analyzeShareVideoOwnership({
     entries: listRes.files.map((f) => ({
       id: f.fileId,
@@ -1388,6 +1494,7 @@ export async function aliShareRapidTransferTo115Real(params: {
       year: params.year,
       status: 'active',
       mediaType: params.mediaType,
+      category: cls.category,
     },
     allSubs: (params.allSubs || []).map((s) => ({
       id: s.id,
@@ -1396,6 +1503,15 @@ export async function aliShareRapidTransferTo115Real(params: {
       year: s.year,
       status: s.status,
       mediaType: s.media_type,
+      category: classifyMediaCategory({
+        mediaType: s.media_type,
+        genres: s.genres,
+        region: s.region,
+        categoryOverride: s.category_override,
+        title: s.official || s.title,
+        alias: s.alias,
+        overview: s.overview,
+      }).category,
     })),
     customReplaceRules: params.customReplaceRules,
   });
@@ -1414,16 +1530,6 @@ export async function aliShareRapidTransferTo115Real(params: {
     fromStaging: false,
   }));
 
-  const cls = classifyMediaCategory({
-    mediaType: params.mediaType,
-    genres: params.genres,
-    region: params.region,
-    categoryDirs: params.categoryDirs,
-    categoryOverride: params.categoryOverride,
-    title: params.title,
-    alias: params.alias,
-    overview: params.overview,
-  });
   const catRootName = cls.categoryFolder;
   const showDirName = `${params.title}${params.year ? ` (${params.year})` : ''}${params.tmdbId ? ` {tmdb-${params.tmdbId}}` : ''}`;
 
@@ -1574,22 +1680,23 @@ export async function aliShareRapidTransferTo115Real(params: {
           cachedDlUrl = dl.url;
         }
         const expectedLen = end - start + 1;
+        // Match verified ali_to_115_rapid.py: Referer=aliyundrive.com first, generous 90s timeout
         let rangeRes = await fetch(cachedDlUrl, {
           headers: {
             Range: `bytes=${start}-${end}`,
-            Referer: 'https://www.alipan.com/',
+            Referer: 'https://www.aliyundrive.com/',
             'User-Agent': UA_WEB,
           },
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(90000),
         });
         if (rangeRes.status === 403) {
           rangeRes = await fetch(cachedDlUrl, {
             headers: {
               Range: `bytes=${start}-${end}`,
-              Referer: 'https://www.aliyundrive.com/',
+              Referer: 'https://www.alipan.com/',
               'User-Agent': UA_WEB,
             },
-            signal: AbortSignal.timeout(25000),
+            signal: AbortSignal.timeout(90000),
           });
         }
         if (!rangeRes.ok && rangeRes.status !== 206) {
@@ -1664,6 +1771,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   }
 
   if (rapidCount === 0) {
+    const allExcluded = excludedCount > 0 && missedCount === 0;
     return {
       ok: false,
       rapidCount: 0,
@@ -1672,7 +1780,9 @@ export async function aliShareRapidTransferTo115Real(params: {
       excludedCount,
       routedOtherCount,
       discoveredSeries,
-      msg: `阿里云盘 → 115 秒传未命中（共 ${listRes.files.length} 个视频）：${lastError || '115 秒传库暂未收录'}`,
+      msg: allExcluded
+        ? `阿里云盘分享内 ${excludedCount} 个视频均与订阅类型/年份不符（已自动过滤防止错入库）`
+        : `阿里云盘 → 115 秒传未命中（共 ${listRes.files.length} 个视频）：${lastError || '115 秒传库暂未收录'}`,
     };
   }
 

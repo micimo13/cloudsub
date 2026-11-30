@@ -2386,9 +2386,24 @@ export class CloudSubStore {
         const subsSnapshot = this.subs.slice();
         let reopenedCount = 0;
         for (const sub of subsSnapshot) {
+          const subCat = classifyMediaCategory({
+            mediaType: sub.media_type,
+            genres: sub.genres,
+            region: sub.region,
+            categoryOverride: sub.category_override,
+            title: sub.official || sub.title,
+            alias: sub.alias,
+            overview: sub.overview,
+          }).category;
           const lib =
-            this.library.find((l) => l.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
-            this.library.find((l) => l.title.toLowerCase() === (sub.official || sub.title).toLowerCase());
+            this.library.find((l) => l.tmdb_id && sub.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
+            this.library.find(
+              (l) =>
+                (!l.tmdb_id || !sub.tmdb_id) &&
+                l.media_type === sub.media_type &&
+                l.category === subCat &&
+                l.title.toLowerCase() === (sub.official || sub.title).toLowerCase()
+            );
           const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
           if (lib) {
             sub.have_eps = lib.have_eps;
@@ -2481,10 +2496,45 @@ export class CloudSubStore {
       }
     }
 
+    const subCls = classifyMediaCategory({
+      mediaType: sub.media_type,
+      genres: sub.genres,
+      region: sub.region,
+      categoryOverride: sub.category_override,
+      title: displayTitle,
+      alias: sub.alias,
+      overview: sub.overview,
+    });
+
+    // For anime subscriptions, also query "${displayTitle} 动漫" when general results may be flooded by a same-name live-action TV drama
+    if (subCls.category === '动漫' && !/动漫|动画|国漫|番剧/.test(displayTitle)) {
+      const animePs = await searchPanSouReal({
+        pansouUrl: this.cfg.pansou_url,
+        kw: `${displayTitle} 动漫`,
+        checkLinks: true,
+      });
+      if (animePs.ok && animePs.items.length > 0) {
+        const existingUrlSet = new Set(mergedItems.map((m) => m.url));
+        for (const item of animePs.items) {
+          if (!existingUrlSet.has(item.url)) {
+            existingUrlSet.add(item.url);
+            mergedItems.push(item);
+          }
+        }
+      }
+    }
+
     // Match existing Emby library entry for episode dedup & quality upgrade (洗版) checks
+    // Never cross-match two different works sharing the same title (e.g. anime vs live-action TV drama)
     const existingLib =
-      this.library.find((l) => l.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
-      this.library.find((l) => l.title.trim().toLowerCase() === displayTitle.toLowerCase());
+      this.library.find((l) => l.tmdb_id && sub.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
+      this.library.find(
+        (l) =>
+          (!l.tmdb_id || !sub.tmdb_id) &&
+          l.media_type === sub.media_type &&
+          l.category === subCls.category &&
+          l.title.trim().toLowerCase() === displayTitle.toLowerCase()
+      );
     const effectiveHaveEps = existingLib ? Math.max(sub.have_eps, existingLib.have_eps) : sub.have_eps;
     const effectiveMissingEps =
       sub.total_eps > 0 ? Math.max(0, sub.total_eps - effectiveHaveEps) : sub.missing_eps;

@@ -1330,8 +1330,19 @@ export async function receiveAndArchive115Real(params: {
     };
   }
 
-  // 4.5 Multi-show share ownership filtering: exclude unsubscribed unrelated shows,
-  // route other active subscriptions, and hold companion/theatrical series for confirmation.
+  const cls = classifyMediaCategory({
+    mediaType: params.mediaType,
+    genres: params.genres,
+    region: params.region,
+    categoryDirs: params.categoryDirs,
+    categoryOverride: params.categoryOverride,
+    title: params.title,
+    alias: params.alias,
+    overview: params.overview,
+  });
+
+  // 4.5 Multi-show & format-conflict share ownership filtering: exclude unsubscribed unrelated shows
+  // or anime/live-action conflicts, route other active subscriptions, and hold companion series for confirmation.
   const ownership = analyzeShareVideoOwnership({
     entries: videosToProcess.map((v) => ({
       id: v.file.fid,
@@ -1345,6 +1356,7 @@ export async function receiveAndArchive115Real(params: {
       year: params.year,
       status: 'active',
       mediaType: params.mediaType,
+      category: cls.category,
     },
     allSubs: (params.allSubs || []).map((s) => ({
       id: s.id,
@@ -1353,6 +1365,15 @@ export async function receiveAndArchive115Real(params: {
       year: s.year,
       status: s.status,
       mediaType: s.media_type,
+      category: classifyMediaCategory({
+        mediaType: s.media_type,
+        genres: s.genres,
+        region: s.region,
+        categoryOverride: s.category_override,
+        title: s.official || s.title,
+        alias: s.alias,
+        overview: s.overview,
+      }).category,
     })),
     customReplaceRules: params.customReplaceRules,
   });
@@ -1372,16 +1393,6 @@ export async function receiveAndArchive115Real(params: {
   }));
 
   // 5 & 6. Group kept/routed videos (+ companion subtitles) by target season path, then batch rename + move
-  const cls = classifyMediaCategory({
-    mediaType: params.mediaType,
-    genres: params.genres,
-    region: params.region,
-    categoryDirs: params.categoryDirs,
-    categoryOverride: params.categoryOverride,
-    title: params.title,
-    alias: params.alias,
-    overview: params.overview,
-  });
   const catRootName = cls.categoryFolder;
   const showDirName = `${params.title}${params.year ? ` (${params.year})` : ''}${params.tmdbId ? ` {tmdb-${params.tmdbId}}` : ''}`;
 
@@ -1655,6 +1666,20 @@ export async function receiveAndArchive115Real(params: {
   if (upgradedCleaned > 0) extras.push(`洗版移入回收站旧版 ${upgradedCleaned} 个`);
   const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
 
+  if (archivedVideoCount === 0 && excludedVideoFids.length > 0 && discoveredSeries.length === 0) {
+    return {
+      ok: false,
+      receivedCount: 0,
+      renamedFiles,
+      strmGenerated: 0,
+      upgradedCleaned: 0,
+      excludedCount: excludedVideoFids.length,
+      routedOtherCount: 0,
+      discoveredSeries,
+      msg: `分享内 ${excludedVideoFids.length} 个视频均与当前「${cls.category}」订阅类型/年份不符，已自动移入 115 回收站防止错入库`,
+    };
+  }
+
   return {
     ok: true,
     receivedCount: archivedVideoCount,
@@ -1837,7 +1862,7 @@ export async function archive115StagingReal(params: {
         ext: ext.replace(/^\./, ''),
         customReplaceRules: params.customReplaceRules,
       });
-      if (ev.score >= 0.65 && (!bestEval || ev.score > bestEval.score)) {
+      if (ev.verdict !== 'rejected' && ev.score >= 0.65 && (!bestEval || ev.score > bestEval.score)) {
         bestSub = sub;
         bestEval = ev;
       }
