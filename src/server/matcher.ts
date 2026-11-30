@@ -280,9 +280,11 @@ const ANIME_TEXT_HINT_RE =
 const KNOWN_DONGHUA_RE =
   /(凡人修仙传|斗破苍穹|斗罗大陆|完美世界|吞噬星空|遮天|仙逆|神印王座|沧元图|师兄啊师兄|牧神记|剑来|一念永恒|武动乾坤|星辰变|画江湖|不良人|一人之下|狐妖小红娘|雾山五行|灵笼|刺客伍六七|时光代理人|镇魂街|全职高手|魔道祖师|天官赐福|罗小黑|百炼成神|永生|炼气十万年|斩神|大主宰|西行纪|逆天邪神|眷思量|长歌行动画|诛仙动画|成何体统|诡秘之主动画)/i;
 
-const JP_KR_TEXT_RE = /([\u3040-\u30ff\uac00-\ud7af]|日漫|日本动漫|日剧|韩剧|日本|韩国)/i;
-const CN_TEXT_HINT_RE = /(国漫|国产|华语|大陆|中国|国语|年番|修仙|仙侠|武侠|玄幻|古风)/i;
-const WESTERN_TEXT_HINT_RE = /(欧美|美剧|英剧|好莱坞|\bHBO\b|\bNetflix\b|\bApple\s?TV\b)/i;
+const JP_KR_TEXT_RE = /([\u3040-\u30ff\uac00-\ud7af]|日漫|日本动漫|日剧|韩剧|日本电影|韩国电影)/i;
+// Strict origin-only hints: NEVER include dubbing/audio/subtitle words like 国语/大陆/双语/粤语/台配
+const CN_ORIGIN_HINT_RE =
+  /(国漫|国产剧|国产电影|国产动画|华语电影|华语剧|港产片|香港电影|台湾电影|陆剧|港剧|台剧|年番|修仙|仙侠|武侠|玄幻)/i;
+const WESTERN_TEXT_HINT_RE = /(欧美|美剧|英剧|好莱坞|\bHBO\b|\bNetflix\b|\bApple\s?TV\b|\bMarvel\b|\bDisney\b|\bDC\b)/i;
 
 export function inferSmartRegion(params: {
   region?: MediaRegion;
@@ -294,24 +296,37 @@ export function inferSmartRegion(params: {
   if (params.region && params.region !== '其他') {
     return params.region;
   }
-  const combined = `${params.title || ''} ${params.alias || ''} ${params.note || ''} ${params.overview || ''}`.trim();
-  if (!combined) return params.region || '华语';
-  if (JP_KR_TEXT_RE.test(combined)) return '日韩';
-  if (CN_TEXT_HINT_RE.test(combined) || KNOWN_DONGHUA_RE.test(combined)) return '华语';
-  if (WESTERN_TEXT_HINT_RE.test(combined)) return '欧美';
-  // If title is predominantly Chinese characters (and not Japanese/Korean), prefer 华语 over 其他
-  const titleText = (params.title || '').trim();
-  const cjkCount = (titleText.match(/[\u4e00-\u9fff]/g) || []).length;
-  const latinCount = (titleText.match(/[A-Za-z]/g) || []).length;
-  if (cjkCount >= 2 && cjkCount >= latinCount && !/[\u3040-\u30ff\uac00-\ud7af]/.test(combined)) {
-    return '华语';
+  // Never inspect resource filename/note for origin region — filenames contain dubbing/audio tags
+  // like "国英双语", "大陆公映国语", "台配", "中字" which describe audio tracks, NOT country of origin.
+  const metaText = `${params.title || ''} ${params.alias || ''}`.trim();
+  const fullMeta = `${metaText} ${params.overview || ''}`.trim();
+  if (!fullMeta) return params.region || '其他';
+
+  if (JP_KR_TEXT_RE.test(metaText)) return '日韩';
+  if (KNOWN_DONGHUA_RE.test(metaText) || CN_ORIGIN_HINT_RE.test(metaText)) return '华语';
+  if (WESTERN_TEXT_HINT_RE.test(fullMeta)) return '欧美';
+
+  // If alias (typically TMDB original_title) is predominantly Latin script (e.g. "Spider-Man", "Dune"),
+  // treat as 欧美 rather than letting localized zh-CN title trigger 华语.
+  const aliasText = (params.alias || '').trim();
+  if (aliasText) {
+    const aliasLatin = (aliasText.match(/[A-Za-z]/g) || []).length;
+    const aliasCjk = (aliasText.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+    if (aliasLatin >= 4 && aliasCjk === 0) {
+      return '欧美';
+    }
   }
+
+  // Fallback checks on overview only for unmistakable genre/origin signals
+  if (JP_KR_TEXT_RE.test(params.overview || '')) return '日韩';
+  if (CN_ORIGIN_HINT_RE.test(params.overview || '')) return '华语';
+
   return params.region || '其他';
 }
 
 /**
  * Classifies media into Primary Category (电影/剧集/动漫/纪录片)
- * and Secondary Sub-Category (华语电影/国产剧/国产动画/日本动漫/欧美剧/中外纪录片 etc.)
+ * and Secondary Sub-Category (华语电影/欧美电影/国产剧/国产动画/日本动漫/欧美剧/中外纪录片 etc.)
  */
 export function classifyMediaCategory(params: {
   mediaType: 'movie' | 'tv';
@@ -333,7 +348,6 @@ export function classifyMediaCategory(params: {
     region: params.region,
     title: params.title,
     alias: params.alias,
-    note: params.note,
     overview: params.overview,
   });
   const dirs: CategoryDirConfig = params.categoryDirs || {
@@ -379,7 +393,7 @@ export function classifyMediaCategory(params: {
     return {
       category: '动漫',
       categoryFolder: dirs.anime || '动漫',
-      subCategory: subMap[region] || '国产动画',
+      subCategory: subMap[region] || '其他动画',
     };
   }
 
@@ -393,7 +407,7 @@ export function classifyMediaCategory(params: {
     return {
       category: '电影',
       categoryFolder: dirs.movie || '电影',
-      subCategory: subMap[region] || '华语电影',
+      subCategory: subMap[region] || '其他电影',
     };
   }
 
@@ -406,7 +420,7 @@ export function classifyMediaCategory(params: {
   return {
     category: '剧集',
     categoryFolder: dirs.tv || '剧集',
-    subCategory: tvSubMap[region] || '国产剧',
+    subCategory: tvSubMap[region] || '其他剧集',
   };
 }
 

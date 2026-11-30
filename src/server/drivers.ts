@@ -105,21 +105,38 @@ export function validateServiceUrl(
 function inferRegionFromTmdb(countries?: string[], lang?: string, title?: string): MediaRegion {
   const c = (countries || []).map((x) => x.toUpperCase());
   const l = (lang || '').toLowerCase();
-  if (
-    c.some((x) => ['CN', 'HK', 'TW', 'SG', 'MO'].includes(x)) ||
-    l === 'zh' ||
-    l.startsWith('zh-') ||
-    l === 'cn' ||
-    l === 'cmn'
-  ) {
+
+  // 1. Original language is the strongest indicator of a work's cultural/production origin
+  //    (prevents English-language Hollywood films with minor CN co-production from becoming 华语电影)
+  if (l === 'zh' || l.startsWith('zh-') || l === 'cn' || l === 'cmn' || l === 'yue') {
     return '华语';
   }
-  if (c.some((x) => ['JP', 'KR'].includes(x)) || l === 'ja' || l === 'ko') {
+  if (l === 'ja' || l === 'ko') {
     return '日韩';
   }
-  if (c.some((x) => ['US', 'GB', 'CA', 'FR', 'DE', 'AU', 'ES', 'IT', 'NL', 'SE'].includes(x)) || l === 'en') {
+  const westernLangs = new Set([
+    'en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'sv', 'no', 'da', 'fi', 'pl', 'ru', 'cs', 'uk', 'el', 'hu', 'ro', 'is',
+  ]);
+  if (westernLangs.has(l)) {
     return '欧美';
   }
+
+  // 2. Fall back to primary production/origin country first, then any listed country
+  const cnSet = new Set(['CN', 'HK', 'TW', 'SG', 'MO']);
+  const jpKrSet = new Set(['JP', 'KR']);
+  const westernSet = new Set([
+    'US', 'GB', 'CA', 'FR', 'DE', 'AU', 'NZ', 'IE', 'ES', 'IT', 'NL', 'SE', 'NO', 'DK', 'FI', 'BE', 'CH', 'AT', 'PL', 'RU', 'MX', 'BR',
+  ]);
+
+  if (c.length > 0) {
+    if (cnSet.has(c[0])) return '华语';
+    if (jpKrSet.has(c[0])) return '日韩';
+    if (westernSet.has(c[0])) return '欧美';
+    if (c.some((x) => westernSet.has(x))) return '欧美';
+    if (c.some((x) => jpKrSet.has(x))) return '日韩';
+    if (c.some((x) => cnSet.has(x))) return '华语';
+  }
+
   return inferSmartRegion({ region: '其他', title });
 }
 
@@ -2400,8 +2417,139 @@ export async function checkin115Real(
 }
 
 // ============================================================================
-// 4. Aliyunpan Real Token Refresh & Directory Browser
+// 4. Aliyunpan Global Rate Limiter, Real Token Refresh & Directory Browser
 // ============================================================================
+const ALI_MIN_GAP_MS = 450;
+const ALI_JITTER_MS = 180;
+let aliQueueChain: Promise<void> = Promise.resolve();
+let aliLastReqAt = 0;
+let aliBackoffUntil = 0;
+let aliRiskHits = 0;
+
+const ALI_RISK_CODES = new Set([
+  'TooManyRequests',
+  'TooManyRequest',
+  'RateLimitExceeded',
+  'RequestLimitExceeded',
+  'UserRequestLimitExceeded',
+  'ShareLinkTooManyRequests',
+  'AccountRateLimit',
+  'ExceedRateLimit',
+  'ForbiddenFileInTheSameTime',
+]);
+const ALI_RISK_MSG_RE = /too\s*many|rate\s*limit|频繁|限流|风控|请求过多|操作过于频繁|请稍后再试/i;
+
+type AliAlertKind = 'risk_backoff' | 'auth_expired';
+let aliAlertHook: ((kind: AliAlertKind, detail: string) => void) | null = null;
+
+export function setAliAlertHook(fn: (kind: AliAlertKind, detail: string) => void): void {
+  aliAlertHook = fn;
+}
+
+function emitAliAlert(kind: AliAlertKind, detail: string): void {
+  try {
+    aliAlertHook?.(kind, detail);
+  } catch {
+    // ignore alert listener failure
+  }
+}
+
+export function getAliRateLimitState(): { backoffRemainingSec: number; riskHits: number } {
+  const rem = Math.max(0, Math.ceil((aliBackoffUntil - Date.now()) / 1000));
+  return { backoffRemainingSec: rem, riskHits: aliRiskHits };
+}
+
+export function resetAliRateLimitState(): void {
+  aliLastReqAt = 0;
+  aliBackoffUntil = 0;
+  aliRiskHits = 0;
+}
+
+function triggerAliRiskBackoff(
+  reason: string,
+  retryAfterSec?: number
+): { ok: false; rateLimited: true; error: string } {
+  aliRiskHits = Math.min(4, aliRiskHits + 1);
+  const baseSec = aliRiskHits === 1 ? 60 : aliRiskHits === 2 ? 180 : 600;
+  const headerSec =
+    retryAfterSec && Number.isFinite(retryAfterSec) && retryAfterSec > 0
+      ? Math.min(900, Math.ceil(retryAfterSec))
+      : 0;
+  const cooldownSec = Math.max(baseSec, headerSec);
+  aliBackoffUntil = Date.now() + cooldownSec * 1000;
+  const msg = `阿里云盘触发风控/限流保护（${reason}），已自动暂停阿里云盘请求 ${cooldownSec} 秒以防封禁`;
+  emitAliAlert('risk_backoff', msg);
+  return {
+    ok: false,
+    rateLimited: true,
+    error: msg,
+  };
+}
+
+export async function aliFetchJsonGuarded<T extends Record<string, unknown>>(
+  url: string,
+  init: RequestInit,
+  opts?: { minGapMs?: number }
+): Promise<{ ok: true; status: number; json: T | null } | { ok: false; rateLimited?: boolean; error: string }> {
+  const nowCheck = Date.now();
+  if (nowCheck < aliBackoffUntil) {
+    const remSec = Math.max(1, Math.ceil((aliBackoffUntil - nowCheck) / 1000));
+    return {
+      ok: false,
+      rateLimited: true,
+      error: `阿里云盘频率保护冷却中（剩余 ${remSec} 秒），已跳过本次请求以防触发限流`,
+    };
+  }
+
+  const gap = Math.max(200, opts?.minGapMs ?? ALI_MIN_GAP_MS);
+  const waitSlot = aliQueueChain.then(async () => {
+    const now = Date.now();
+    const jitter = Math.floor(Math.random() * ALI_JITTER_MS);
+    const waitMs = aliLastReqAt + gap + jitter - now;
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
+    aliLastReqAt = Date.now();
+  });
+  aliQueueChain = waitSlot.catch(() => {});
+  await waitSlot;
+
+  // Re-check backoff after waiting in queue in case an earlier queued call tripped risk control
+  if (Date.now() < aliBackoffUntil) {
+    const remSec = Math.max(1, Math.ceil((aliBackoffUntil - Date.now()) / 1000));
+    return {
+      ok: false,
+      rateLimited: true,
+      error: `阿里云盘频率保护冷却中（剩余 ${remSec} 秒），已自动中止后续请求`,
+    };
+  }
+
+  try {
+    const res = await fetch(url, init);
+    if (res.status === 429 || res.status === 405 || res.status === 503) {
+      const retryAfterRaw = res.headers.get('retry-after');
+      const retryAfterNum = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+      return triggerAliRiskBackoff(`HTTP ${res.status}`, Number.isFinite(retryAfterNum) ? retryAfterNum : undefined);
+    }
+
+    const json = res.status === 204 ? null : ((await res.json().catch(() => null)) as T | null);
+    if (!res.ok && json) {
+      const code = String(json.code ?? '');
+      const message = String(json.message ?? json.error ?? '');
+      if (ALI_RISK_CODES.has(code) || ALI_RISK_MSG_RE.test(code) || ALI_RISK_MSG_RE.test(message)) {
+        return triggerAliRiskBackoff(message || code || `HTTP ${res.status}`);
+      }
+    }
+
+    if (res.ok || res.status === 204 || res.status === 202) {
+      aliRiskHits = 0;
+    }
+    return { ok: true, status: res.status, json };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
 const aliTokenCache: {
   rtHash: string;
   accessToken: string;
@@ -2431,6 +2579,7 @@ export async function refreshAliTokenReal(
   deviceId?: string;
   nickName?: string;
   fatalAuth?: boolean;
+  rateLimited?: boolean;
   msg: string;
 }> {
   const rt = refreshToken.trim();
@@ -2454,205 +2603,139 @@ export async function refreshAliTokenReal(
     };
   }
 
-  try {
-    const res = await fetch('https://auth.aliyundrive.com/v2/account/token', {
+  const req = await aliFetchJsonGuarded<{
+    access_token?: string;
+    refresh_token?: string;
+    default_drive_id?: string;
+    resource_drive_id?: string;
+    user_id?: string;
+    device_id?: string;
+    nick_name?: string;
+    user_name?: string;
+    expires_in?: number;
+    code?: string;
+    message?: string;
+  }>(
+    'https://auth.aliyundrive.com/v2/account/token',
+    {
       method: 'POST',
       headers: { 'User-Agent': UA_WEB, 'Content-Type': 'application/json' },
       body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: rt }),
       signal: AbortSignal.timeout(15000),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      access_token?: string;
-      refresh_token?: string;
-      default_drive_id?: string;
-      resource_drive_id?: string;
-      user_id?: string;
-      device_id?: string;
-      nick_name?: string;
-      user_name?: string;
-      expires_in?: number;
-      code?: string;
-      message?: string;
-    } | null;
+    },
+    { minGapMs: 500 }
+  );
 
-    if (!res.ok || !json?.access_token) {
-      const code = String(json?.code || '');
-      const fatal =
-        res.status === 400 ||
-        res.status === 401 ||
-        code.includes('RefreshToken') ||
-        code.includes('InvalidToken');
-      return {
-        ok: false,
-        fatalAuth: fatal,
-        msg: json?.message || `阿里云盘刷新令牌失败 (HTTP ${res.status})`,
-      };
-    }
-
-    const nextRt = json.refresh_token && json.refresh_token !== rt ? json.refresh_token : rt;
-    if (nextRt !== rt && onRotatedToken) {
-      onRotatedToken(nextRt);
-    }
-
-    const userId = String(json.user_id || '');
-    const deviceId =
-      String(json.device_id || '').trim() ||
-      crypto
-        .createHash('sha256')
-        .update(`cloudsub-ali-dev:${userId || json.default_drive_id || nextRt.slice(0, 12)}`)
-        .digest('hex')
-        .slice(0, 24);
-
-    aliTokenCache.rtHash = crypto.createHash('sha1').update(nextRt).digest('hex');
-    aliTokenCache.accessToken = json.access_token;
-    aliTokenCache.driveId = String(json.default_drive_id || json.resource_drive_id || '');
-    aliTokenCache.userId = userId;
-    aliTokenCache.deviceId = deviceId;
-    aliTokenCache.nickName = String(json.nick_name || json.user_name || '');
-    aliTokenCache.expAt = Date.now() + Math.max(600, Number(json.expires_in || 7200) - 300) * 1000;
-
+  if (!req.ok) {
     return {
-      ok: true,
-      accessToken: aliTokenCache.accessToken,
-      driveId: aliTokenCache.driveId,
-      userId: aliTokenCache.userId,
-      deviceId: aliTokenCache.deviceId,
-      nickName: aliTokenCache.nickName,
-      msg: `阿里云盘已登录：${aliTokenCache.nickName || '已验证'}`,
+      ok: false,
+      fatalAuth: false,
+      rateLimited: req.rateLimited,
+      msg: req.error,
     };
-  } catch (err) {
-    return { ok: false, fatalAuth: false, msg: (err as Error).message };
   }
+
+  const json = req.json;
+  if (req.status < 200 || req.status >= 300 || !json?.access_token) {
+    const code = String(json?.code || '');
+    const fatal =
+      req.status === 400 ||
+      req.status === 401 ||
+      code.includes('RefreshToken') ||
+      code.includes('InvalidToken');
+    const msg = json?.message || `阿里云盘刷新令牌失败 (HTTP ${req.status})`;
+    if (fatal) {
+      emitAliAlert('auth_expired', msg);
+    }
+    return {
+      ok: false,
+      fatalAuth: fatal,
+      msg,
+    };
+  }
+
+  const nextRt = json.refresh_token && json.refresh_token !== rt ? json.refresh_token : rt;
+  if (nextRt !== rt && onRotatedToken) {
+    onRotatedToken(nextRt);
+  }
+
+  const userId = String(json.user_id || '');
+  const deviceId =
+    String(json.device_id || '').trim() ||
+    crypto
+      .createHash('sha256')
+      .update(`cloudsub-ali-dev:${userId || json.default_drive_id || nextRt.slice(0, 12)}`)
+      .digest('hex')
+      .slice(0, 24);
+
+  aliTokenCache.rtHash = crypto.createHash('sha1').update(nextRt).digest('hex');
+  aliTokenCache.accessToken = json.access_token;
+  aliTokenCache.driveId = String(json.default_drive_id || json.resource_drive_id || '');
+  aliTokenCache.userId = userId;
+  aliTokenCache.deviceId = deviceId;
+  aliTokenCache.nickName = String(json.nick_name || json.user_name || '');
+  aliTokenCache.expAt = Date.now() + Math.max(600, Number(json.expires_in || 7200) - 300) * 1000;
+
+  return {
+    ok: true,
+    accessToken: aliTokenCache.accessToken,
+    driveId: aliTokenCache.driveId,
+    userId: aliTokenCache.userId,
+    deviceId: aliTokenCache.deviceId,
+    nickName: aliTokenCache.nickName,
+    msg: `阿里云盘已登录：${aliTokenCache.nickName || '已验证'}`,
+  };
 }
 
 export async function listAliDirsReal(
   refreshToken: string,
   parentId: string,
   onRotatedToken?: (newRt: string) => void
-): Promise<{ ok: boolean; dirs: CloudDirItem[]; error?: string }> {
+): Promise<{ ok: boolean; dirs: CloudDirItem[]; rateLimited?: boolean; error?: string }> {
   const auth = await refreshAliTokenReal(refreshToken, onRotatedToken);
   if (!auth.ok || !auth.accessToken || !auth.driveId) {
-    return { ok: false, dirs: [], error: auth.msg };
+    return { ok: false, dirs: [], rateLimited: auth.rateLimited, error: auth.msg };
   }
-  try {
-    const res = await fetch('https://api.aliyundrive.com/adrive/v3/file/list', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${auth.accessToken}`,
-        'Content-Type': 'application/json',
-        'User-Agent': UA_WEB,
-      },
-      body: JSON.stringify({
-        drive_id: auth.driveId,
-        parent_file_id: parentId || 'root',
-        limit: 100,
-        type: 'folder',
-        order_by: 'name',
-        order_direction: 'ASC',
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      items?: Array<{ file_id?: string; name?: string }>;
-      message?: string;
-    } | null;
-    if (!res.ok || !json?.items) {
-      return { ok: false, dirs: [], error: json?.message || `HTTP ${res.status}` };
-    }
-    return {
-      ok: true,
-      dirs: json.items.map((x) => ({
-        cid: String(x.file_id || ''),
-        name: String(x.name || ''),
-        count: 0,
-      })),
-    };
-  } catch (err) {
-    return { ok: false, dirs: [], error: (err as Error).message };
+
+  const req = await aliFetchJsonGuarded<{
+    items?: Array<{ file_id?: string; name?: string }>;
+    message?: string;
+  }>('https://api.alipan.com/adrive/v3/file/list', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${auth.accessToken}`,
+      'Content-Type': 'application/json',
+      'User-Agent': UA_WEB,
+      Referer: 'https://www.alipan.com/',
+      Origin: 'https://www.alipan.com',
+    },
+    body: JSON.stringify({
+      drive_id: auth.driveId,
+      parent_file_id: parentId || 'root',
+      limit: 100,
+      type: 'folder',
+      order_by: 'name',
+      order_direction: 'ASC',
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!req.ok) {
+    return { ok: false, dirs: [], rateLimited: req.rateLimited, error: req.error };
   }
+  if (req.status < 200 || req.status >= 300 || !req.json?.items) {
+    return { ok: false, dirs: [], error: req.json?.message || `HTTP ${req.status}` };
+  }
+  return {
+    ok: true,
+    dirs: req.json.items.map((x) => ({
+      cid: String(x.file_id || ''),
+      name: String(x.name || ''),
+      count: 0,
+    })),
+  };
 }
 
-export async function cleanAliTempDirReal(
-  refreshToken: string,
-  parentId: string,
-  keepHours: number,
-  onRotatedToken?: (newRt: string) => void
-): Promise<{ ok: boolean; removed: number; msg: string }> {
-  const cleanParent = (parentId || '').trim();
-  if (!refreshToken.trim()) {
-    return { ok: false, removed: 0, msg: '未登录阿里云盘' };
-  }
-  // Safety guard: never auto-clean root directory!
-  if (!cleanParent || cleanParent === 'root' || cleanParent === 'ali_dir_staging') {
-    return { ok: true, removed: 0, msg: '未指定阿里云盘专属中转子目录，已跳过自动清理以防误删' };
-  }
-  const auth = await refreshAliTokenReal(refreshToken, onRotatedToken);
-  if (!auth.ok || !auth.accessToken || !auth.driveId) {
-    return { ok: false, removed: 0, msg: auth.msg };
-  }
-
-  try {
-    const listRes = await fetch('https://api.aliyundrive.com/adrive/v3/file/list', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${auth.accessToken}`,
-        'Content-Type': 'application/json',
-        'User-Agent': UA_WEB,
-      },
-      body: JSON.stringify({
-        drive_id: auth.driveId,
-        parent_file_id: cleanParent,
-        limit: 100,
-        order_by: 'updated_at',
-        order_direction: 'ASC',
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const listJson = (await listRes.json().catch(() => null)) as {
-      items?: Array<{ file_id?: string; name?: string; updated_at?: string; created_at?: string }>;
-      message?: string;
-    } | null;
-    if (!listRes.ok || !listJson?.items) {
-      return { ok: false, removed: 0, msg: listJson?.message || `阿里云盘列目录失败 HTTP ${listRes.status}` };
-    }
-
-    const cutoffMs = Date.now() - Math.max(1, keepHours || 2) * 3600 * 1000;
-    const expired = listJson.items.filter((it) => {
-      const ts = Date.parse(it.updated_at || it.created_at || '');
-      return Number.isFinite(ts) && ts < cutoffMs && Boolean(it.file_id);
-    });
-
-    if (expired.length === 0) {
-      return { ok: true, removed: 0, msg: `阿里云盘暂存目录干净，无超过 ${Math.max(1, keepHours || 2)} 小时的过期项` };
-    }
-
-    let removed = 0;
-    for (const item of expired.slice(0, 30)) {
-      const trRes = await fetch('https://api.aliyundrive.com/adrive/v2/recyclebin/trash', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${auth.accessToken}`,
-          'Content-Type': 'application/json',
-          'User-Agent': UA_WEB,
-        },
-        body: JSON.stringify({ drive_id: auth.driveId, file_id: item.file_id }),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (trRes.ok || trRes.status === 204) {
-        removed += 1;
-      }
-      await sleep(250);
-    }
-
-    return {
-      ok: true,
-      removed,
-      msg: `已将阿里云盘暂存区 ${removed} 个超时项移入回收站`,
-    };
-  } catch (err) {
-    return { ok: false, removed: 0, msg: (err as Error).message };
-  }
-}
 
 // ============================================================================
 // 5. Emby Real Media Library Reader & Auto Refresh Driver

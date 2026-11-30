@@ -8,8 +8,11 @@ import type {
   TmdbSeasonInfo,
 } from '../types/cloudsub.ts';
 import {
+  aliFetchJsonGuarded,
   clean115DuplicateEpisodesInFolderReal,
   ensure115PathReal,
+  get115RateLimitState,
+  getAliRateLimitState,
   refreshAliTokenReal,
   validateServiceUrl,
 } from './drivers.ts';
@@ -509,36 +512,36 @@ interface AliShareFile {
 async function getAliShareTokenReal(
   shareId: string,
   sharePwd: string
-): Promise<{ ok: boolean; shareToken?: string; error?: string }> {
-  try {
-    const res = await fetch('https://api.aliyundrive.com/v2/share_link/get_share_token', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': UA_WEB,
-        Referer: 'https://www.alipan.com/',
-      },
-      body: JSON.stringify({
-        share_id: shareId,
-        share_pwd: sharePwd || '',
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      share_token?: string;
-      message?: string;
-      code?: string;
-    } | null;
-    if (!res.ok || !json?.share_token) {
-      return {
-        ok: false,
-        error: json?.message || json?.code || `获取阿里云盘分享令牌失败 (HTTP ${res.status})`,
-      };
-    }
-    return { ok: true, shareToken: json.share_token };
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
+): Promise<{ ok: boolean; shareToken?: string; rateLimited?: boolean; error?: string }> {
+  const req = await aliFetchJsonGuarded<{
+    share_token?: string;
+    message?: string;
+    code?: string;
+  }>('https://api.alipan.com/v2/share_link/get_share_token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': UA_WEB,
+      Referer: 'https://www.alipan.com/',
+      Origin: 'https://www.alipan.com',
+    },
+    body: JSON.stringify({
+      share_id: shareId,
+      share_pwd: sharePwd || '',
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!req.ok) {
+    return { ok: false, rateLimited: req.rateLimited, error: req.error };
   }
+  const json = req.json;
+  if (req.status < 200 || req.status >= 300 || !json?.share_token) {
+    return {
+      ok: false,
+      error: json?.message || json?.code || `获取阿里云盘分享令牌失败 (HTTP ${req.status})`,
+    };
+  }
+  return { ok: true, shareToken: json.share_token };
 }
 
 async function listAliShareVideosReal(params: {
@@ -547,23 +550,34 @@ async function listAliShareVideosReal(params: {
   parentFileId: string;
   maxDepth?: number;
   maxFiles?: number;
-}): Promise<{ ok: boolean; files: AliShareFile[]; error?: string }> {
+}): Promise<{ ok: boolean; files: AliShareFile[]; rateLimited?: boolean; error?: string }> {
   const maxDepth = params.maxDepth ?? 4;
   const maxFiles = params.maxFiles ?? 40;
   const videos: AliShareFile[] = [];
+  let rateLimitErr = '';
 
   const walk = async (parentId: string, relFolders: string[], depth: number): Promise<string | null> => {
-    if (depth > maxDepth || videos.length >= maxFiles) return null;
+    if (rateLimitErr || depth > maxDepth || videos.length >= maxFiles) return null;
     let marker = '';
-    for (let page = 0; page < 5 && videos.length < maxFiles; page++) {
-      await sleep(220);
-      const res = await fetch('https://api.aliyundrive.com/adrive/v2/file/list_by_share', {
+    for (let page = 0; page < 5 && videos.length < maxFiles && !rateLimitErr; page++) {
+      const req = await aliFetchJsonGuarded<{
+        items?: Array<{
+          file_id?: string;
+          name?: string;
+          size?: number;
+          type?: string;
+          content_hash?: string;
+        }>;
+        next_marker?: string;
+        message?: string;
+      }>('https://api.alipan.com/adrive/v2/file/list_by_share', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': UA_WEB,
           'x-share-token': params.shareToken,
           Referer: 'https://www.alipan.com/',
+          Origin: 'https://www.alipan.com',
         },
         body: JSON.stringify({
           share_id: params.shareId,
@@ -575,28 +589,28 @@ async function listAliShareVideosReal(params: {
         }),
         signal: AbortSignal.timeout(20000),
       });
-      const json = (await res.json().catch(() => null)) as {
-        items?: Array<{
-          file_id?: string;
-          name?: string;
-          size?: number;
-          type?: string;
-          content_hash?: string;
-        }>;
-        next_marker?: string;
-        message?: string;
-      } | null;
 
-      if (!res.ok || !json?.items) {
-        return json?.message || `读取阿里云盘分享目录失败 (HTTP ${res.status})`;
+      if (!req.ok) {
+        if (req.rateLimited) {
+          rateLimitErr = req.error;
+          return req.error;
+        }
+        return req.error;
+      }
+
+      const json = req.json;
+      if (req.status < 200 || req.status >= 300 || !json?.items) {
+        return json?.message || `读取阿里云盘分享目录失败 (HTTP ${req.status})`;
       }
 
       for (const it of json.items) {
+        if (rateLimitErr) break;
         const fid = String(it.file_id || '');
         const name = String(it.name || '');
         if (!fid || !name) continue;
         if (it.type === 'folder') {
           const subErr = await walk(fid, [...relFolders, name], depth + 1);
+          if (rateLimitErr) return rateLimitErr;
           if (subErr && videos.length === 0) return subErr;
         } else if (VIDEO_EXT_RE.test(name)) {
           videos.push({
@@ -619,6 +633,9 @@ async function listAliShareVideosReal(params: {
   };
 
   const err = await walk(params.parentFileId || 'root', [], 0);
+  if (rateLimitErr) {
+    return { ok: false, files: videos, rateLimited: true, error: rateLimitErr };
+  }
   if (err && videos.length === 0) {
     return { ok: false, files: [], error: err };
   }
@@ -697,7 +714,7 @@ async function ensureAliDeviceSessionReal(params: {
   userId: string;
   deviceId: string;
   forceRecreate?: boolean;
-}): Promise<{ ok: boolean; session?: AliDeviceSession; error?: string }> {
+}): Promise<{ ok: boolean; session?: AliDeviceSession; rateLimited?: boolean; error?: string }> {
   const userId = params.userId.trim();
   const deviceId =
     params.deviceId.trim() ||
@@ -733,36 +750,35 @@ async function ensureAliDeviceSessionReal(params: {
     expAt: Date.now() + 4 * 60 * 60 * 1000,
   };
 
-  try {
-    const res = await fetch(`${ALI_API_BASE}/users/v1/users/device/create_session`, {
-      method: 'POST',
-      headers: buildAliSignedHeaders(params.accessToken, session),
-      body: JSON.stringify({
-        deviceName: 'Chrome Browser',
-        modelName: 'Windows Web',
-        pubKey: session.pubKeyHex,
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      result?: boolean;
-      success?: boolean;
-      code?: string;
-      message?: string;
-    } | null;
+  const req = await aliFetchJsonGuarded<{
+    result?: boolean;
+    success?: boolean;
+    code?: string;
+    message?: string;
+  }>(`${ALI_API_BASE}/users/v1/users/device/create_session`, {
+    method: 'POST',
+    headers: buildAliSignedHeaders(params.accessToken, session),
+    body: JSON.stringify({
+      deviceName: 'Chrome Browser',
+      modelName: 'Windows Web',
+      pubKey: session.pubKeyHex,
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
 
-    if (!res.ok || (json && json.success === false && json.result !== true)) {
-      return {
-        ok: false,
-        error: json?.message || json?.code || `初始化阿里云盘设备会话失败 (HTTP ${res.status})`,
-      };
-    }
-
-    aliSessionCache.set(cacheKey, session);
-    return { ok: true, session };
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
+  if (!req.ok) {
+    return { ok: false, rateLimited: req.rateLimited, error: req.error };
   }
+  const json = req.json;
+  if (req.status < 200 || req.status >= 300 || (json && json.success === false && json.result !== true)) {
+    return {
+      ok: false,
+      error: json?.message || json?.code || `初始化阿里云盘设备会话失败 (HTTP ${req.status})`,
+    };
+  }
+
+  aliSessionCache.set(cacheKey, session);
+  return { ok: true, session };
 }
 
 async function createAliTempFolderReal(params: {
@@ -771,9 +787,10 @@ async function createAliTempFolderReal(params: {
   parentFileId: string;
   folderName: string;
   session?: AliDeviceSession | null;
-}): Promise<{ ok: boolean; fileId?: string; error?: string }> {
-  try {
-    const res = await fetch(`${ALI_API_BASE}/adrive/v2/file/createWithFolders`, {
+}): Promise<{ ok: boolean; fileId?: string; rateLimited?: boolean; error?: string }> {
+  const req = await aliFetchJsonGuarded<{ file_id?: string; message?: string }>(
+    `${ALI_API_BASE}/adrive/v2/file/createWithFolders`,
+    {
       method: 'POST',
       headers: buildAliSignedHeaders(params.accessToken, params.session),
       body: JSON.stringify({
@@ -784,15 +801,15 @@ async function createAliTempFolderReal(params: {
         check_name_mode: 'auto_rename',
       }),
       signal: AbortSignal.timeout(15000),
-    });
-    const json = (await res.json().catch(() => null)) as { file_id?: string; message?: string } | null;
-    if (!res.ok || !json?.file_id) {
-      return { ok: false, error: json?.message || `创建阿里云盘暂存目录失败 (HTTP ${res.status})` };
     }
-    return { ok: true, fileId: json.file_id };
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
+  );
+  if (!req.ok) {
+    return { ok: false, rateLimited: req.rateLimited, error: req.error };
   }
+  if (req.status < 200 || req.status >= 300 || !req.json?.file_id) {
+    return { ok: false, error: req.json?.message || `创建阿里云盘暂存目录失败 (HTTP ${req.status})` };
+  }
+  return { ok: true, fileId: req.json.file_id };
 }
 
 async function copyAliShareFileReal(params: {
@@ -803,9 +820,10 @@ async function copyAliShareFileReal(params: {
   toDriveId: string;
   toParentFileId: string;
   session?: AliDeviceSession | null;
-}): Promise<{ ok: boolean; copiedFileId?: string; error?: string }> {
-  try {
-    const res = await fetch(`${ALI_API_BASE}/adrive/v2/file/copy`, {
+}): Promise<{ ok: boolean; copiedFileId?: string; rateLimited?: boolean; error?: string }> {
+  const req = await aliFetchJsonGuarded<{ file_id?: string; message?: string }>(
+    `${ALI_API_BASE}/adrive/v2/file/copy`,
+    {
       method: 'POST',
       headers: {
         ...buildAliSignedHeaders(params.accessToken, params.session),
@@ -819,15 +837,16 @@ async function copyAliShareFileReal(params: {
         to_parent_file_id: params.toParentFileId,
       }),
       signal: AbortSignal.timeout(20000),
-    });
-    const json = (await res.json().catch(() => null)) as { file_id?: string; message?: string } | null;
-    if (!res.ok || !json?.file_id) {
-      return { ok: false, error: json?.message || `阿里云盘转存暂存区失败 (HTTP ${res.status})` };
-    }
-    return { ok: true, copiedFileId: json.file_id };
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
+    },
+    { minGapMs: 650 }
+  );
+  if (!req.ok) {
+    return { ok: false, rateLimited: req.rateLimited, error: req.error };
   }
+  if (req.status < 200 || req.status >= 300 || !req.json?.file_id) {
+    return { ok: false, error: req.json?.message || `阿里云盘转存暂存区失败 (HTTP ${req.status})` };
+  }
+  return { ok: true, copiedFileId: req.json.file_id };
 }
 
 async function getAliFileMetaReal(params: {
@@ -842,42 +861,42 @@ async function getAliFileMetaReal(params: {
   name?: string;
   downloadUrl?: string;
   punishFlag?: number;
+  rateLimited?: boolean;
   error?: string;
 }> {
-  try {
-    const res = await fetch(`${ALI_API_BASE}/v2/file/get`, {
-      method: 'POST',
-      headers: buildAliSignedHeaders(params.accessToken, params.session),
-      body: JSON.stringify({
-        drive_id: params.driveId,
-        file_id: params.fileId,
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      name?: string;
-      size?: number;
-      content_hash?: string;
-      content_hash_name?: string;
-      download_url?: string;
-      url?: string;
-      punish_flag?: number;
-      message?: string;
-    } | null;
-    if (!res.ok || !json) {
-      return { ok: false, error: json?.message || `读取阿里云盘文件信息失败 (HTTP ${res.status})` };
-    }
-    return {
-      ok: true,
-      name: String(json.name || ''),
-      size: Number(json.size || 0),
-      sha1: String(json.content_hash || '').toUpperCase(),
-      downloadUrl: String(json.download_url || json.url || '').trim() || undefined,
-      punishFlag: Number(json.punish_flag || 0),
-    };
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
+  const req = await aliFetchJsonGuarded<{
+    name?: string;
+    size?: number;
+    content_hash?: string;
+    content_hash_name?: string;
+    download_url?: string;
+    url?: string;
+    punish_flag?: number;
+    message?: string;
+  }>(`${ALI_API_BASE}/v2/file/get`, {
+    method: 'POST',
+    headers: buildAliSignedHeaders(params.accessToken, params.session),
+    body: JSON.stringify({
+      drive_id: params.driveId,
+      file_id: params.fileId,
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!req.ok) {
+    return { ok: false, rateLimited: req.rateLimited, error: req.error };
   }
+  const json = req.json;
+  if (req.status < 200 || req.status >= 300 || !json) {
+    return { ok: false, error: json?.message || `读取阿里云盘文件信息失败 (HTTP ${req.status})` };
+  }
+  return {
+    ok: true,
+    name: String(json.name || ''),
+    size: Number(json.size || 0),
+    sha1: String(json.content_hash || '').toUpperCase(),
+    downloadUrl: String(json.download_url || json.url || '').trim() || undefined,
+    punishFlag: Number(json.punish_flag || 0),
+  };
 }
 
 async function getAliDownloadUrlReal(params: {
@@ -889,12 +908,21 @@ async function getAliDownloadUrlReal(params: {
   session?: AliDeviceSession | null;
   fallbackUrl?: string;
   punishFlag?: number;
-}): Promise<{ ok: boolean; url?: string; session?: AliDeviceSession | null; error?: string }> {
+}): Promise<{ ok: boolean; url?: string; session?: AliDeviceSession | null; rateLimited?: boolean; error?: string }> {
   let activeSession = params.session || null;
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await fetch(`${ALI_API_BASE}/v2/file/get_download_url`, {
+    const req = await aliFetchJsonGuarded<{
+      url?: string;
+      cdn_url?: string;
+      download_url?: string;
+      internal_url?: string;
+      code?: string;
+      message?: string;
+      punish_flag?: number;
+    }>(
+      `${ALI_API_BASE}/v2/file/get_download_url`,
+      {
         method: 'POST',
         headers: buildAliSignedHeaders(params.accessToken, activeSession),
         body: JSON.stringify({
@@ -903,94 +931,287 @@ async function getAliDownloadUrlReal(params: {
           expire_sec: 900,
         }),
         signal: AbortSignal.timeout(15000),
+      },
+      { minGapMs: 650 }
+    );
+
+    if (!req.ok) {
+      return { ok: false, session: activeSession, rateLimited: req.rateLimited, error: req.error };
+    }
+
+    const json = req.json;
+    const isOkHttp = req.status >= 200 && req.status < 300;
+    const errCode = String(json?.code || '');
+    const needsSessionRefresh =
+      attempt === 0 &&
+      Boolean(params.userId) &&
+      (req.status === 401 ||
+        req.status === 403 ||
+        errCode.includes('Signature') ||
+        errCode.includes('Device') ||
+        (isOkHttp && !json?.url && !json?.cdn_url && !json?.download_url && !json?.internal_url));
+
+    if (needsSessionRefresh) {
+      const recreated = await ensureAliDeviceSessionReal({
+        accessToken: params.accessToken,
+        userId: params.userId!,
+        deviceId: params.deviceId || '',
+        forceRecreate: true,
       });
-      const json = (await res.json().catch(() => null)) as {
-        url?: string;
-        cdn_url?: string;
-        download_url?: string;
-        internal_url?: string;
-        code?: string;
-        message?: string;
-        punish_flag?: number;
-      } | null;
-
-      const errCode = String(json?.code || '');
-      const needsSessionRefresh =
-        attempt === 0 &&
-        Boolean(params.userId) &&
-        (res.status === 401 ||
-          res.status === 403 ||
-          errCode.includes('Signature') ||
-          errCode.includes('Device') ||
-          (res.ok && !json?.url && !json?.cdn_url && !json?.download_url && !json?.internal_url));
-
-      if (needsSessionRefresh) {
-        const recreated = await ensureAliDeviceSessionReal({
-          accessToken: params.accessToken,
-          userId: params.userId!,
-          deviceId: params.deviceId || '',
-          forceRecreate: true,
-        });
-        if (recreated.ok && recreated.session) {
-          activeSession = recreated.session;
-          continue;
-        }
+      if (recreated.rateLimited) {
+        return { ok: false, session: activeSession, rateLimited: true, error: recreated.error };
       }
-
-      const candidateUrl = String(
-        json?.url || json?.cdn_url || json?.download_url || json?.internal_url || params.fallbackUrl || ''
-      ).trim();
-
-      if (candidateUrl) {
-        const urlCheck = validateServiceUrl(candidateUrl, { allowLan: false });
-        if (!urlCheck.ok) {
-          return { ok: false, session: activeSession, error: `阿里云盘直链地址校验未通过：${urlCheck.reason}` };
-        }
-        return { ok: true, url: candidateUrl, session: activeSession };
+      if (recreated.ok && recreated.session) {
+        activeSession = recreated.session;
+        continue;
       }
+    }
 
-      const punish = Number(json?.punish_flag || params.punishFlag || 0);
-      if (punish > 0) {
-        return {
-          ok: false,
-          session: activeSession,
-          error: `阿里云盘该文件已被违规屏蔽 (punish_flag=${punish})，无法读取校验分片`,
-        };
+    const candidateUrl = String(
+      json?.url || json?.cdn_url || json?.download_url || json?.internal_url || params.fallbackUrl || ''
+    ).trim();
+
+    if (candidateUrl) {
+      const urlCheck = validateServiceUrl(candidateUrl, { allowLan: false });
+      if (!urlCheck.ok) {
+        return { ok: false, session: activeSession, error: `阿里云盘直链地址校验未通过：${urlCheck.reason}` };
       }
+      return { ok: true, url: candidateUrl, session: activeSession };
+    }
 
-      const diagDetail = json?.message || errCode || (json ? `keys=${Object.keys(json).slice(0, 6).join(',')}` : 'empty');
+    const punish = Number(json?.punish_flag || params.punishFlag || 0);
+    if (punish > 0) {
       return {
         ok: false,
         session: activeSession,
-        error: `获取阿里云盘直链失败 (HTTP ${res.status}, ${diagDetail})`,
+        error: `阿里云盘该文件已被违规屏蔽 (punish_flag=${punish})，无法读取校验分片`,
       };
-    } catch (err) {
-      return { ok: false, session: activeSession, error: (err as Error).message };
     }
+
+    const diagDetail = json?.message || errCode || (json ? `keys=${Object.keys(json).slice(0, 6).join(',')}` : 'empty');
+    return {
+      ok: false,
+      session: activeSession,
+      error: `获取阿里云盘直链失败 (HTTP ${req.status}, ${diagDetail})`,
+    };
   }
 
   return { ok: false, session: activeSession, error: '获取阿里云盘直链重试失败' };
 }
 
-async function trashAliFileReal(params: {
+export async function deleteAliFilePermanentlyReal(params: {
   accessToken: string;
   driveId: string;
   fileId: string;
   session?: AliDeviceSession | null;
-}): Promise<void> {
-  try {
-    await fetch(`${ALI_API_BASE}/v2/recyclebin/trash`, {
-      method: 'POST',
-      headers: buildAliSignedHeaders(params.accessToken, params.session),
-      body: JSON.stringify({
-        drive_id: params.driveId,
-        file_id: params.fileId,
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-  } catch {
-    // Non-fatal cleanup error
+}): Promise<{ ok: boolean; rateLimited?: boolean; error?: string }> {
+  const headers = buildAliSignedHeaders(params.accessToken, params.session);
+  let lastErr = '';
+
+  // 1. Primary: /v3/file/delete with permanently: true (skips recycle bin)
+  const r1 = await aliFetchJsonGuarded<{ code?: string; message?: string }>(`${ALI_API_BASE}/v3/file/delete`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      drive_id: params.driveId,
+      file_id: params.fileId,
+      permanently: true,
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r1.ok) {
+    if (r1.rateLimited) return { ok: false, rateLimited: true, error: r1.error };
+    lastErr = r1.error;
+  } else {
+    if ((r1.status >= 200 && r1.status < 300) || r1.status === 404 || r1.json?.code === 'NotFound.File') {
+      return { ok: true };
+    }
+    lastErr = r1.json?.message || r1.json?.code || `v3/file/delete HTTP ${r1.status}`;
   }
+
+  // 2. Fallback: /v2/file/delete (direct permanent delete in Aliyun Drive PDS API)
+  const r2 = await aliFetchJsonGuarded<{ code?: string; message?: string }>(`${ALI_API_BASE}/v2/file/delete`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      drive_id: params.driveId,
+      file_id: params.fileId,
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r2.ok) {
+    if (r2.rateLimited) return { ok: false, rateLimited: true, error: r2.error };
+    lastErr = r2.error;
+  } else {
+    if ((r2.status >= 200 && r2.status < 300) || r2.status === 404 || r2.json?.code === 'NotFound.File') {
+      return { ok: true };
+    }
+    lastErr = r2.json?.message || r2.json?.code || `v2/file/delete HTTP ${r2.status}`;
+  }
+
+  // 3. Fallback: Web client batch permanent delete (/adrive/v3/batch -> /file/delete)
+  const r3 = await aliFetchJsonGuarded<{
+    responses?: Array<{ id?: string; status?: number; body?: { code?: string; message?: string } }>;
+    message?: string;
+  }>(`${ALI_API_BASE}/adrive/v3/batch`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      requests: [
+        {
+          body: {
+            drive_id: params.driveId,
+            file_id: params.fileId,
+          },
+          headers: { 'Content-Type': 'application/json' },
+          id: params.fileId,
+          method: 'POST',
+          url: '/file/delete',
+        },
+      ],
+      resource: 'file',
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r3.ok) {
+    if (r3.rateLimited) return { ok: false, rateLimited: true, error: r3.error };
+    lastErr = r3.error;
+  } else {
+    const itemStatus = r3.json?.responses?.[0]?.status;
+    if (r3.status >= 200 && r3.status < 300 && itemStatus && [200, 202, 204, 404].includes(itemStatus)) {
+      return { ok: true };
+    }
+    lastErr =
+      r3.json?.responses?.[0]?.body?.message ||
+      r3.json?.responses?.[0]?.body?.code ||
+      r3.json?.message ||
+      `adrive/v3/batch HTTP ${r3.status}/${itemStatus ?? 'unknown'}`;
+  }
+
+  return { ok: false, error: lastErr || '阿里云盘彻底删除失败' };
+}
+
+export async function cleanAliTempDirReal(
+  refreshToken: string,
+  parentId: string,
+  keepHours: number,
+  onRotatedToken?: (newRt: string) => void
+): Promise<{ ok: boolean; removed: number; rateLimited?: boolean; msg: string }> {
+  const cleanParent = (parentId || '').trim();
+  if (!refreshToken.trim()) {
+    return { ok: false, removed: 0, msg: '未登录阿里云盘' };
+  }
+  // Safety guard: never auto-clean root directory!
+  if (!cleanParent || cleanParent === 'root' || cleanParent === 'ali_dir_staging') {
+    return { ok: true, removed: 0, msg: '未指定阿里云盘专属中转子目录，已跳过自动清理以防误删' };
+  }
+  const rlBefore = getAliRateLimitState();
+  if (rlBefore.backoffRemainingSec > 0) {
+    return {
+      ok: false,
+      removed: 0,
+      rateLimited: true,
+      msg: `阿里云盘频率保护冷却中（剩余 ${rlBefore.backoffRemainingSec} 秒），已跳过本次暂存清理`,
+    };
+  }
+
+  const auth = await refreshAliTokenReal(refreshToken, onRotatedToken);
+  if (!auth.ok || !auth.accessToken || !auth.driveId) {
+    return { ok: false, removed: 0, rateLimited: auth.rateLimited, msg: auth.msg };
+  }
+
+  let aliSession: AliDeviceSession | null = null;
+  if (auth.userId) {
+    const sessRes = await ensureAliDeviceSessionReal({
+      accessToken: auth.accessToken,
+      userId: auth.userId,
+      deviceId: auth.deviceId || '',
+    });
+    if (sessRes.rateLimited) {
+      return { ok: false, removed: 0, rateLimited: true, msg: sessRes.error || '阿里云盘触发限流保护' };
+    }
+    if (sessRes.ok && sessRes.session) {
+      aliSession = sessRes.session;
+    }
+  }
+
+  const listReq = await aliFetchJsonGuarded<{
+    items?: Array<{ file_id?: string; name?: string; updated_at?: string; created_at?: string }>;
+    message?: string;
+  }>(`${ALI_API_BASE}/adrive/v3/file/list`, {
+    method: 'POST',
+    headers: buildAliSignedHeaders(auth.accessToken, aliSession),
+    body: JSON.stringify({
+      drive_id: auth.driveId,
+      parent_file_id: cleanParent,
+      limit: 100,
+      order_by: 'updated_at',
+      order_direction: 'ASC',
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!listReq.ok) {
+    return { ok: false, removed: 0, rateLimited: listReq.rateLimited, msg: listReq.error };
+  }
+  const listJson = listReq.json;
+  if (listReq.status < 200 || listReq.status >= 300 || !listJson?.items) {
+    return { ok: false, removed: 0, msg: listJson?.message || `阿里云盘列目录失败 HTTP ${listReq.status}` };
+  }
+
+  const cutoffMs = Date.now() - Math.max(1, keepHours || 2) * 3600 * 1000;
+  const expired = listJson.items.filter((it) => {
+    const ts = Date.parse(it.updated_at || it.created_at || '');
+    return Number.isFinite(ts) && ts < cutoffMs && Boolean(it.file_id);
+  });
+
+  if (expired.length === 0) {
+    return { ok: true, removed: 0, msg: `阿里云盘暂存目录干净，无超过 ${Math.max(1, keepHours || 2)} 小时的过期项` };
+  }
+
+  let removed = 0;
+  let lastDelErr = '';
+  let rateLimitErr = '';
+  for (const item of expired.slice(0, 30)) {
+    if (!item.file_id) continue;
+    const delRes = await deleteAliFilePermanentlyReal({
+      accessToken: auth.accessToken,
+      driveId: auth.driveId,
+      fileId: item.file_id,
+      session: aliSession,
+    });
+    if (delRes.rateLimited) {
+      rateLimitErr = delRes.error || '阿里云盘触发频率保护';
+      break;
+    }
+    if (delRes.ok) {
+      removed += 1;
+    } else if (delRes.error) {
+      lastDelErr = delRes.error;
+    }
+  }
+
+  if (rateLimitErr) {
+    return {
+      ok: removed > 0,
+      removed,
+      rateLimited: true,
+      msg: `${rateLimitErr}（暂停前已直接彻底删除 ${removed} 个超时项）`,
+    };
+  }
+
+  if (removed === 0 && lastDelErr) {
+    return {
+      ok: false,
+      removed: 0,
+      msg: `阿里云盘暂存区彻底删除失败（待清理 ${Math.min(expired.length, 30)} 项）：${lastDelErr}`,
+    };
+  }
+
+  return {
+    ok: true,
+    removed,
+    msg: `已直接彻底删除阿里云盘暂存区 ${removed} 个超时项（跳过回收站）`,
+  };
 }
 
 // ============================================================================
@@ -1060,6 +1281,17 @@ export async function aliShareRapidTransferTo115Real(params: {
     };
   }
 
+  const aliRlBefore = getAliRateLimitState();
+  if (aliRlBefore.backoffRemainingSec > 0) {
+    return {
+      ok: false,
+      rapidCount: 0,
+      missedCount: 0,
+      strmGenerated: 0,
+      msg: `阿里云盘频率保护冷却中（剩余 ${aliRlBefore.backoffRemainingSec} 秒），已跳过本次阿里→115 秒传`,
+    };
+  }
+
   // 1. Refresh Aliyun access_token
   const aliAuth = await refreshAliTokenReal(params.aliRefreshToken, params.onRotatedAliToken);
   if (!aliAuth.ok || !aliAuth.accessToken || !aliAuth.driveId) {
@@ -1071,7 +1303,7 @@ export async function aliShareRapidTransferTo115Real(params: {
       rapidCount: 0,
       missedCount: 0,
       strmGenerated: 0,
-      msg: `阿里云盘认证失败：${aliAuth.msg}`,
+      msg: aliAuth.rateLimited ? aliAuth.msg : `阿里云盘认证失败：${aliAuth.msg}`,
     };
   }
 
@@ -1083,6 +1315,15 @@ export async function aliShareRapidTransferTo115Real(params: {
       userId: aliAuth.userId,
       deviceId: aliAuth.deviceId || '',
     });
+    if (sessRes.rateLimited) {
+      return {
+        ok: false,
+        rapidCount: 0,
+        missedCount: 0,
+        strmGenerated: 0,
+        msg: sessRes.error || '阿里云盘触发频率保护，已暂停秒传',
+      };
+    }
     if (sessRes.ok && sessRes.session) {
       aliSession = sessRes.session;
     }
@@ -1193,6 +1434,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   let routedOtherCount = 0;
   let consecutiveDlFailures = 0;
   let lastError = '';
+  let aliCleanupResult: { ok: boolean; error?: string } = { ok: true };
 
   try {
     for (const srcFile of listRes.files) {
@@ -1239,8 +1481,6 @@ export async function aliShareRapidTransferTo115Real(params: {
         : cls;
       const effShowDir = `${effTitle}${effYear ? ` (${effYear})` : ''}${effTmdbId ? ` {tmdb-${effTmdbId}}` : ''}`;
 
-      await sleep(300);
-
       // Copy into Aliyun temp folder so we have authoritative SHA1 + download URL for sign_check
       const copied = await copyAliShareFileReal({
         accessToken: aliAuth.accessToken,
@@ -1254,6 +1494,7 @@ export async function aliShareRapidTransferTo115Real(params: {
       if (!copied.ok || !copied.copiedFileId) {
         missedCount += 1;
         lastError = copied.error || '转存到阿里暂存区失败';
+        if (copied.rateLimited) break;
         continue;
       }
 
@@ -1263,6 +1504,11 @@ export async function aliShareRapidTransferTo115Real(params: {
         fileId: copied.copiedFileId,
         session: aliSession,
       });
+      if (meta.rateLimited) {
+        missedCount += 1;
+        lastError = meta.error || '阿里云盘触发频率保护';
+        break;
+      }
       const sha1 = meta.sha1 || srcFile.sha1;
       const fileSize = meta.size || srcFile.size;
       if (!sha1 || fileSize <= 0) {
@@ -1303,6 +1549,7 @@ export async function aliShareRapidTransferTo115Real(params: {
       if (!ensured.ok || !ensured.cid) {
         missedCount += 1;
         lastError = ensured.error || '创建 115 目标归档目录失败';
+        if (get115RateLimitState().backoffRemainingSec > 0) break;
         continue;
       }
 
@@ -1396,6 +1643,9 @@ export async function aliShareRapidTransferTo115Real(params: {
       } else {
         missedCount += 1;
         lastError = rapid.msg;
+        if (getAliRateLimitState().backoffRemainingSec > 0) {
+          break;
+        }
         if (rapid.msg.includes('拉取阿里云盘二次校验分片失败')) {
           consecutiveDlFailures += 1;
         } else {
@@ -1404,8 +1654,8 @@ export async function aliShareRapidTransferTo115Real(params: {
       }
     }
   } finally {
-    // Always clean up temporary Aliyun staging folder so Aliyun Drive stays clean
-    await trashAliFileReal({
+    // Always permanently delete temporary Aliyun staging folder (bypassing recycle bin)
+    aliCleanupResult = await deleteAliFilePermanentlyReal({
       accessToken: aliAuth.accessToken,
       driveId: aliAuth.driveId,
       fileId: tempFolder.fileId,
@@ -1435,6 +1685,9 @@ export async function aliShareRapidTransferTo115Real(params: {
   if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 302 STRM`);
   if (missedCount > 0) extras.push(`另有 ${missedCount} 个未命中秒传库`);
   const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
+  const cleanupNote = aliCleanupResult.ok
+    ? '已直接彻底删除阿里暂存目录'
+    : `阿里暂存目录彻底删除未成功（${aliCleanupResult.error || '将由定时清理重试'}）`;
 
   return {
     ok: true,
@@ -1444,6 +1697,6 @@ export async function aliShareRapidTransferTo115Real(params: {
     excludedCount,
     routedOtherCount,
     discoveredSeries,
-    msg: `阿里云盘 → 115 SHA1 秒传完成：命中 ${rapidCount}/${listRes.files.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，已自动清理阿里暂存目录`,
+    msg: `阿里云盘 → 115 SHA1 秒传完成：命中 ${rapidCount}/${listRes.files.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，${cleanupNote}`,
   };
 }

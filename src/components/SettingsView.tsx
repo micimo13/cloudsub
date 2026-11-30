@@ -1024,6 +1024,9 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                     placeholder="http://192.168.1.10:3000"
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
+                  <span className="block text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                    与控制页同端口（3000）可直接生效（播放接口已免后台登录并独立 HMAC 签名）；切勿对局域网/外网播放器填 127.0.0.1。若需公网隔离后台，可配置环境变量 STRM_PORT=3001 启用独立播放端口。
+                  </span>
                 </label>
               </div>
 

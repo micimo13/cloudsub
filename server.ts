@@ -19,6 +19,7 @@ import {
   list115DirsReal,
   listAliDirsReal,
   refreshAliTokenReal,
+  resetAliRateLimitState,
   searchPanSouReal,
   searchTmdb,
   sendWecomTextReal,
@@ -34,6 +35,7 @@ import type { LogLevel, MediaCategory, MediaRegion } from './src/types/cloudsub.
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
+const STRM_PORT = Number(process.env.STRM_PORT || 0);
 const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 
 async function startServer() {
@@ -923,7 +925,7 @@ async function startServer() {
       return;
     }
 
-    if (store.cfg.strm_redirect_mode === 'proxy' && req.method === 'GET') {
+    if (store.cfg.strm_redirect_mode === 'proxy' && (req.method === 'GET' || req.method === 'HEAD')) {
       const controller = new AbortController();
       res.on('close', () => controller.abort());
       try {
@@ -934,6 +936,7 @@ async function startServer() {
           headers.Range = req.headers.range;
         }
         const upstream = await fetch(resolved.url, {
+          method: req.method,
           headers,
           redirect: 'follow',
           signal: controller.signal,
@@ -943,7 +946,7 @@ async function startServer() {
           const val = upstream.headers.get(h);
           if (val) res.setHeader(h, val);
         }
-        if (!upstream.body) {
+        if (req.method === 'HEAD' || !upstream.body) {
           res.end();
           return;
         }
@@ -1285,6 +1288,7 @@ async function startServer() {
       onTokenSaved: (refreshToken) => {
         store.secrets.ali_refresh_token = refreshToken;
         store.cfg.ali_auth_circuit_open = false;
+        resetAliRateLimitState();
         store.addLog('INFO', '阿里云盘登录', '阿里云盘扫码登录成功，refresh_token 已持久化至本地 SQLite 并解除熔断');
         store.persist();
       },
@@ -1299,6 +1303,7 @@ async function startServer() {
       return;
     }
     store.secrets.ali_refresh_token = rt;
+    resetAliRateLimitState();
     const check = await refreshAliTokenReal(rt, (newRt) => {
       store.secrets.ali_refresh_token = newRt;
     });
@@ -1311,6 +1316,7 @@ async function startServer() {
   app.post('/api/cloud/ali/logout', (_req, res) => {
     store.secrets.ali_refresh_token = '';
     store.cfg.ali_auth_circuit_open = false;
+    resetAliRateLimitState();
     store.addLog('INFO', '阿里云盘退出', '已清除服务端保存的阿里云盘 refresh_token');
     store.persist();
     res.json({ ok: true, msg: '已清除阿里云盘登录凭据' });
@@ -1321,6 +1327,7 @@ async function startServer() {
       res.status(400).json({ ok: false, msg: '尚未保存阿里云盘 refresh_token' });
       return;
     }
+    resetAliRateLimitState();
     const check = await refreshAliTokenReal(store.secrets.ali_refresh_token, (newRt) => {
       store.secrets.ali_refresh_token = newRt;
     });
@@ -1601,6 +1608,16 @@ async function startServer() {
     console.log(`[CloudSub] Server running on http://0.0.0.0:${PORT} (DB: ${store.db.dbPath})`);
     startBackgroundScheduler();
   });
+
+  if (Number.isInteger(STRM_PORT) && STRM_PORT > 0 && STRM_PORT !== PORT) {
+    const strmApp = express();
+    strmApp.get('/api/health', (_req, res) => res.json({ ok: true, service: 'cloudsub-strm' }));
+    strmApp.get('/api/strm/play', handleStrmPlay);
+    strmApp.head('/api/strm/play', handleStrmPlay);
+    strmApp.listen(STRM_PORT, '0.0.0.0', () => {
+      console.log(`[CloudSub] Dedicated STRM 302 playback server listening on http://0.0.0.0:${STRM_PORT}`);
+    });
+  }
 }
 
 startServer().catch((err) => {

@@ -30,10 +30,10 @@ import {
   checkEmbyConnectionReal,
   checkin115Real,
   clean115ExpiredStagingReal,
-  cleanAliTempDirReal,
   fetchEmbyLibraryReal,
   fetchTmdbDetail,
   get115RateLimitState,
+  getAliRateLimitState,
   list115FilesReal,
   merge115DuplicateFoldersReal,
   receiveAndArchive115Real,
@@ -42,6 +42,7 @@ import {
   searchTmdb,
   sendWecomTextReal,
   set115AlertHook,
+  setAliAlertHook,
   triggerEmbyRefreshReal,
   validateServiceUrl,
 } from './drivers.ts';
@@ -53,7 +54,7 @@ import {
   normalizeText,
   parseWordsReplaceText,
 } from './matcher.ts';
-import { aliShareRapidTransferTo115Real } from './rapid115.ts';
+import { aliShareRapidTransferTo115Real, cleanAliTempDirReal } from './rapid115.ts';
 import { countStrmFiles, sync115LibraryToStrmReal } from './strm.ts';
 
 interface InternalSecrets {
@@ -1393,6 +1394,27 @@ export class CloudSubStore {
       }
       this.persist();
     });
+
+    setAliAlertHook((kind, detail) => {
+      this.addLog('WARN', kind === 'auth_expired' ? '阿里凭据告警' : '阿里风控保护', detail);
+      const nowMs = Date.now();
+      const key = `ali_${kind}`;
+      const lastSent = alertCooldown.get(key) || 0;
+      if (nowMs - lastSent < 6 * 3600 * 1000) return;
+      alertCooldown.set(key, nowMs);
+      if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
+        void sendWecomTextReal({
+          corpid: this.cfg.wecom_corpid,
+          secret: this.secrets.wecom_secret,
+          agentid: this.cfg.wecom_agentid,
+          touser: this.cfg.wecom_touser,
+          proxy: this.cfg.wecom_proxy,
+          title: kind === 'auth_expired' ? '【告警】阿里云盘凭据已失效' : '【告警】阿里云盘触发风控限流退避',
+          text: `${detail}\n建议检查阿里云盘登录状态或适当降低秒传频率。`,
+        });
+      }
+      this.persist();
+    });
   }
 
   private syncSequenceCounters(): void {
@@ -1681,12 +1703,17 @@ export class CloudSubStore {
       !Array.isArray(sub.genres) ||
       sub.genres.length === 0 ||
       sub.genres.every((g) => g === '剧集' || g === '电影' || g === '剧情');
-    const needsRegion = !sub.region || sub.region === '其他';
+    const aliasTrim = (sub.alias || '').trim();
+    const aliasLooksWestern =
+      aliasTrim.length >= 4 &&
+      (aliasTrim.match(/[A-Za-z]/g) || []).length >= 4 &&
+      !/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(aliasTrim);
+    const needsRegion = !sub.region || sub.region === '其他' || (sub.region === '华语' && aliasLooksWestern);
     const needsSeasonMap = sub.media_type === 'tv' && (!Array.isArray(sub.season_map) || sub.season_map.length === 0);
-    const needsStatus = sub.media_type === 'tv' && !sub.tmdb_status;
+    const needsStatus = !sub.tmdb_status;
     if (!needsGenres && !needsRegion && !needsSeasonMap && !needsStatus) return;
 
-    if (this.secrets.tmdb_api_key.trim() && sub.tmdb_id > 0 && sub.tmdb_id < 700000) {
+    if (this.secrets.tmdb_api_key.trim() && sub.tmdb_id > 0 && sub.tmdb_id < 9000000) {
       const detail = await fetchTmdbDetail({
         base: this.cfg.tmdb_base,
         apiKey: this.secrets.tmdb_api_key,
@@ -1719,7 +1746,7 @@ export class CloudSubStore {
       }
     }
 
-    // Always apply smart region fallback if still '其他'
+    // Apply safe smart region fallback only when still '其他'
     sub.region = inferSmartRegion({
       region: sub.region,
       title: sub.official || sub.title,
@@ -1939,10 +1966,9 @@ export class CloudSubStore {
       region: sub?.region || rank?.region,
       title: params.subTitle,
       alias: sub?.alias,
-      note: params.note,
       overview: sub?.overview || rank?.overview,
     });
-    const tmdbId = sub?.tmdb_id || rank?.tmdb_id || 900000 + this.nextFoundId;
+    const tmdbId = sub?.tmdb_id || rank?.tmdb_id || 9000000 + this.nextFoundId;
     const year = sub?.year || rank?.year || '2025';
     const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
 
@@ -2128,7 +2154,6 @@ export class CloudSubStore {
       region: params.region || sub?.region || rank?.region,
       title: params.subTitle,
       alias: sub?.alias,
-      note: params.note,
       overview: sub?.overview || rank?.overview,
     });
     const tmdbId = params.tmdbId || sub?.tmdb_id || 0;
@@ -2213,6 +2238,13 @@ export class CloudSubStore {
         if (this.cfg.ali_auth_circuit_open) {
           const msg = '阿里云盘认证熔断已触发，请先在「网盘与分类路径」重新扫码登录或点击重连阿里云盘';
           this.addLog('WARN', '阿里→115秒传拦截', `[${params.subTitle}] ${msg}`);
+          this.persist();
+          return { ok: false, msg };
+        }
+        const aliRl = getAliRateLimitState();
+        if (aliRl.backoffRemainingSec > 0) {
+          const msg = `阿里云盘频率保护冷却中（剩余 ${aliRl.backoffRemainingSec} 秒），已跳过本次阿里→115 秒传`;
+          this.addLog('WARN', '阿里风控保护', `[${params.subTitle}] ${msg}`);
           this.persist();
           return { ok: false, msg };
         }
@@ -2832,6 +2864,13 @@ export class CloudSubStore {
         if (this.cfg.ali_auth_circuit_open) {
           return { status: 'error', detail: '认证熔断已开启，请重新扫码登录或点击重连阿里云盘' };
         }
+        const aliRl = getAliRateLimitState();
+        if (aliRl.backoffRemainingSec > 0) {
+          return {
+            status: 'warn',
+            detail: `当前处于阿里云盘风控限流退避窗口（剩余 ${aliRl.backoffRemainingSec}s）`,
+          };
+        }
         const auth = await refreshAliTokenReal(this.secrets.ali_refresh_token, (newRt) => {
           this.secrets.ali_refresh_token = newRt;
           this.persist();
@@ -3091,6 +3130,14 @@ export class CloudSubStore {
     if (this.cfg.ali_auth_circuit_open) {
       return { ok: false, removed: 0, msg: '阿里云盘认证熔断中，已跳过暂存清理' };
     }
+    const aliRl = getAliRateLimitState();
+    if (aliRl.backoffRemainingSec > 0) {
+      return {
+        ok: false,
+        removed: 0,
+        msg: `阿里云盘频率保护冷却中（剩余 ${aliRl.backoffRemainingSec} 秒），已跳过本次暂存清理`,
+      };
+    }
     const res = await cleanAliTempDirReal(
       this.secrets.ali_refresh_token,
       this.cfg.ali_parent_id,
@@ -3231,6 +3278,11 @@ export class CloudSubStore {
     const waitPending = this.pending.filter((p) => p.state === 'wait').length;
     const strmCount = countStrmFiles(this.cfg.strm_dir);
     const rl = get115RateLimitState();
+    const aliRl = getAliRateLimitState();
+
+    const rlNotes: string[] = [];
+    if (rl.backoffRemainingSec > 0) rlNotes.push(`115 限流退避剩余 ${rl.backoffRemainingSec}s`);
+    if (aliRl.backoffRemainingSec > 0) rlNotes.push(`阿里限流退避剩余 ${aliRl.backoffRemainingSec}s`);
 
     const lines = [
       `统计日期：${today}`,
@@ -3238,7 +3290,7 @@ export class CloudSubStore {
       `追更中订阅：${activeCount} 条 · 已完结：${doneCount} 条 · 待确认：${waitPending} 条`,
       `Emby 片库：${this.library.length} 部（${this.getLibraryFileTotal()} 文件）· 本地 STRM：${strmCount} 个`,
       `115 签到状态：${this.cfg.checkin_115_last_date === today ? `今日已签（${this.cfg.checkin_115_last_msg || '成功'}）` : this.cfg.checkin_115_last_msg || '今日未签'}`,
-      `近 24h 告警/错误日志：${warnErr24h} 条${rl.backoffRemainingSec > 0 ? ` · 115 限流退避剩余 ${rl.backoffRemainingSec}s` : ''}`,
+      `近 24h 告警/错误日志：${warnErr24h} 条${rlNotes.length > 0 ? ` · ${rlNotes.join(' · ')}` : ''}`,
     ];
     const report = lines.join('\n');
 
