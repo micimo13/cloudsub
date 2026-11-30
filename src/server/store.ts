@@ -2121,6 +2121,31 @@ export class CloudSubStore {
 
     const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
 
+    const isPermanentShareFailure = (errMsg: string): boolean =>
+      /(链接已过期|分享已取消|涉嫌违规|访问码错误|链接已失效|你已经转存过该文件|share_link is cancelled|share_link is forbidden|share_link is not found|ShareLink\.(Cancelled|Expired|Forbidden)|115 秒传库暂未收录|未发现可秒传的视频文件|已被违规屏蔽)/i.test(
+        errMsg
+      );
+
+    const recordDeadOrDuplicateLink = (errMsg: string, alreadyExists = false) => {
+      if (!params.url || this.found.some((f) => f.url === params.url)) return;
+      const t = nowSec();
+      this.found.unshift({
+        id: ++this.nextFoundId,
+        sub_id: params.subId,
+        sub_title: params.subTitle,
+        cloud: params.cloud,
+        url: params.url,
+        pw: params.pw,
+        note: params.note,
+        score: params.score,
+        matched: alreadyExists,
+        transferred: alreadyExists,
+        msg: errMsg,
+        created_at: t,
+        updated_at: t,
+      });
+    };
+
     // If real 115 cookie is present, execute real 115 API transfer/rename/archive + STRM!
     if (this.secrets.cookie115.trim()) {
       if (params.cloud === '115') {
@@ -2153,7 +2178,16 @@ export class CloudSubStore {
           },
         });
         if (!realRes.ok) {
-          this.addLog('WARN', '115真实转存失败', `[${params.subTitle}] ${realRes.msg}`);
+          const alreadyExists = realRes.msg.includes('你已经转存过该文件');
+          if (alreadyExists) {
+            recordDeadOrDuplicateLink(realRes.msg, true);
+            this.addLog('INFO', '115已存在跳过', `[${params.subTitle}] ${realRes.msg}（已记入去重列表，不再重复转存）`);
+          } else {
+            if (isPermanentShareFailure(realRes.msg)) {
+              recordDeadOrDuplicateLink(realRes.msg, false);
+            }
+            this.addLog('WARN', '115真实转存失败', `[${params.subTitle}] ${realRes.msg}`);
+          }
           this.persist();
           return { ok: false, msg: realRes.msg };
         }
@@ -2206,6 +2240,9 @@ export class CloudSubStore {
           },
         });
         if (!rapid.ok) {
+          if (isPermanentShareFailure(rapid.msg)) {
+            recordDeadOrDuplicateLink(rapid.msg, false);
+          }
           this.addLog('WARN', '阿里→115秒传失败', `[${params.subTitle}] ${rapid.msg}`);
           this.persist();
           return { ok: false, msg: rapid.msg };
@@ -2226,7 +2263,9 @@ export class CloudSubStore {
         embyUrl: this.cfg.emby_url,
         apiKey: this.secrets.emby_api_key,
       });
-      this.addLog(ref.ok ? 'INFO' : 'WARN', 'Emby自动刷新', `[${params.subTitle}] ${ref.msg}`);
+      if (!ref.skipped) {
+        this.addLog(ref.ok ? 'INFO' : 'WARN', 'Emby自动刷新', `[${params.subTitle}] ${ref.msg}`);
+      }
     }
 
     // Send real WeCom notification if configured
@@ -2510,8 +2549,10 @@ export class CloudSubStore {
     let queuedPending = 0;
 
     if (this.cfg.auto_transfer) {
+      let failedAttempts = 0;
+      const MAX_FAILED_ATTEMPTS_PER_POLL = 6;
       for (const item of autoCandidates) {
-        if (transferred >= 2) break;
+        if (transferred >= 2 || failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
         const xfer = await this.executeTransferReal({
           subId: sub.id,
           tmdbId: sub.tmdb_id,
@@ -2530,6 +2571,8 @@ export class CloudSubStore {
         if (xfer.ok) {
           transferred += 1;
           if (item.isUpgrade) upgradedCount += 1;
+        } else {
+          failedAttempts += 1;
         }
       }
     }

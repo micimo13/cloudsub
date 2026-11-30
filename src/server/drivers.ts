@@ -2406,12 +2406,16 @@ const aliTokenCache: {
   rtHash: string;
   accessToken: string;
   driveId: string;
+  userId: string;
+  deviceId: string;
   nickName: string;
   expAt: number;
 } = {
   rtHash: '',
   accessToken: '',
   driveId: '',
+  userId: '',
+  deviceId: '',
   nickName: '',
   expAt: 0,
 };
@@ -2423,6 +2427,8 @@ export async function refreshAliTokenReal(
   ok: boolean;
   accessToken?: string;
   driveId?: string;
+  userId?: string;
+  deviceId?: string;
   nickName?: string;
   fatalAuth?: boolean;
   msg: string;
@@ -2431,11 +2437,18 @@ export async function refreshAliTokenReal(
   if (!rt) return { ok: false, msg: '未配置阿里云盘 refresh_token' };
 
   const hash = crypto.createHash('sha1').update(rt).digest('hex');
-  if (aliTokenCache.rtHash === hash && aliTokenCache.accessToken && Date.now() < aliTokenCache.expAt) {
+  if (
+    aliTokenCache.rtHash === hash &&
+    aliTokenCache.accessToken &&
+    aliTokenCache.userId &&
+    Date.now() < aliTokenCache.expAt
+  ) {
     return {
       ok: true,
       accessToken: aliTokenCache.accessToken,
       driveId: aliTokenCache.driveId,
+      userId: aliTokenCache.userId,
+      deviceId: aliTokenCache.deviceId,
       nickName: aliTokenCache.nickName,
       msg: `阿里云盘已登录：${aliTokenCache.nickName || '有效会话'}`,
     };
@@ -2452,6 +2465,9 @@ export async function refreshAliTokenReal(
       access_token?: string;
       refresh_token?: string;
       default_drive_id?: string;
+      resource_drive_id?: string;
+      user_id?: string;
+      device_id?: string;
       nick_name?: string;
       user_name?: string;
       expires_in?: number;
@@ -2478,9 +2494,20 @@ export async function refreshAliTokenReal(
       onRotatedToken(nextRt);
     }
 
+    const userId = String(json.user_id || '');
+    const deviceId =
+      String(json.device_id || '').trim() ||
+      crypto
+        .createHash('sha256')
+        .update(`cloudsub-ali-dev:${userId || json.default_drive_id || nextRt.slice(0, 12)}`)
+        .digest('hex')
+        .slice(0, 24);
+
     aliTokenCache.rtHash = crypto.createHash('sha1').update(nextRt).digest('hex');
     aliTokenCache.accessToken = json.access_token;
-    aliTokenCache.driveId = String(json.default_drive_id || '');
+    aliTokenCache.driveId = String(json.default_drive_id || json.resource_drive_id || '');
+    aliTokenCache.userId = userId;
+    aliTokenCache.deviceId = deviceId;
     aliTokenCache.nickName = String(json.nick_name || json.user_name || '');
     aliTokenCache.expAt = Date.now() + Math.max(600, Number(json.expires_in || 7200) - 300) * 1000;
 
@@ -2488,6 +2515,8 @@ export async function refreshAliTokenReal(
       ok: true,
       accessToken: aliTokenCache.accessToken,
       driveId: aliTokenCache.driveId,
+      userId: aliTokenCache.userId,
+      deviceId: aliTokenCache.deviceId,
       nickName: aliTokenCache.nickName,
       msg: `阿里云盘已登录：${aliTokenCache.nickName || '已验证'}`,
     };
@@ -2763,10 +2792,15 @@ export async function fetchEmbyLibraryReal(params: {
   }
 }
 
+const embyAuthBackoff = {
+  keySig: '',
+  until: 0,
+};
+
 export async function triggerEmbyRefreshReal(params: {
   embyUrl: string;
   apiKey: string;
-}): Promise<{ ok: boolean; msg: string }> {
+}): Promise<{ ok: boolean; skipped?: boolean; msg: string }> {
   const base = (params.embyUrl || '').trim().replace(/\/+$/, '');
   const key = (params.apiKey || '').trim();
   if (!base || !key) {
@@ -2775,6 +2809,15 @@ export async function triggerEmbyRefreshReal(params: {
   const chk = validateServiceUrl(base, { allowLan: true });
   if (!chk.ok) return { ok: false, msg: `Emby 地址无效：${chk.reason}` };
 
+  const keySig = crypto.createHash('sha1').update(`${base}|${key}`).digest('hex');
+  if (embyAuthBackoff.keySig === keySig && Date.now() < embyAuthBackoff.until) {
+    return {
+      ok: false,
+      skipped: true,
+      msg: 'Emby 鉴权冷却中（最近返回 HTTP 401，请更新有效 API Key 后自动恢复）',
+    };
+  }
+
   try {
     const res = await fetch(`${base}/emby/Library/Refresh?api_key=${encodeURIComponent(key)}`, {
       method: 'POST',
@@ -2782,7 +2825,13 @@ export async function triggerEmbyRefreshReal(params: {
       signal: AbortSignal.timeout(15000),
     });
     if (res.ok || res.status === 204) {
+      if (embyAuthBackoff.keySig === keySig) embyAuthBackoff.until = 0;
       return { ok: true, msg: '已向 Emby 发送全库增量刷新指令' };
+    }
+    if (res.status === 401) {
+      embyAuthBackoff.keySig = keySig;
+      embyAuthBackoff.until = Date.now() + 3 * 60 * 1000;
+      return { ok: false, msg: 'Emby 刷新返回 HTTP 401（API Key 无效或 Emby 尚未初始化）' };
     }
     return { ok: false, msg: `Emby 刷新返回 HTTP ${res.status}` };
   } catch (err) {
