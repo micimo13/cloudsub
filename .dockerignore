@@ -1,0 +1,24 @@
+# 构建上下文排除项
+#
+# 关键：Dockerfile 的顺序是 COPY package*.json → RUN npm ci → COPY . .
+# 没有本文件时，最后那次 COPY 会把宿主机的 node_modules（可能是 macOS/Windows
+# 或在别的 Node 版本下装的）覆盖进镜像，得到「装机成功但一启动就报模块错误」的镜像。
+node_modules
+dist
+data
+coverage
+
+# 开发期产物，运行镜像不需要
+tests
+.github
+.git
+.gitignore
+*.log
+*.db
+*.db-wal
+*.db-shm
+
+# 环境变量文件一律不进镜像（.env.example 只是样例，也无需要）
+.env
+.env.*
+!.env.example

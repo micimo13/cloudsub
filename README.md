@@ -109,6 +109,40 @@ npm run dev
 
 ---
 
+## 开发与测试
+
+```bash
+npm ci              # 安装依赖（依赖 package-lock.json，请勿删除该文件）
+npm run lint        # 类型检查（tsc --noEmit）
+npm run build       # 前端构建
+npm test            # 单元测试（node:test + tsx）
+```
+
+单元测试位于 `tests/`，是以下几处历史缺陷的回归护栏：
+
+| 文件 | 覆盖内容 |
+| :--- | :--- |
+| `matcher-season-episode.test.ts` | `第N季` 的季号不得被当成集数；季号补零；`第N部` 按季处理 |
+| `matcher-text-normalization.test.ts` | 中文数字季号归一化；装饰性 emoji 不得被当作反和谐替代符 |
+| `netguard.test.ts` | 主机安全护栏：IPv6 字面量 / IPv4-mapped / 云元数据端点 / `allowLan` 边界 |
+| `store-backup.test.ts` | 备份导出必须剥离密钥，并强制关闭 `strm_delete_cloud_on_missing` |
+
+CI（`.github/workflows/ci.yml`）在每次 push / PR 上执行 `npm ci` → `tsc --noEmit` → `npm run build` → `npm test`。
+
+### 已知限制
+
+- **SSRF 护栏不做 DNS 解析**：解析到内网的域名（如 `localtest.me`）在字符串层面仍会被放行。
+  彻底修复需要异步解析 + IP 钉扎，会与 HTTP 代理场景冲突。**公网部署时请在容器层额外封禁 RFC1918 出站。**
+  详见 `src/server/netGuard.ts` 顶部注释。
+- **反和谐 emoji 采用位置敏感策略**：只有紧贴汉字的 emoji 才被视为替代符并还原
+  （`凡人修🧚传` → `凡人修仙传`）；独立装饰 emoji（`斗罗大陆 🔥`）不会被误替换成汉字。
+  代价是**被空白隔开的替代符不再还原**（`斗破苍穹 🩸` 保持原样）。
+- **`CLOUDSUB_CLEAN_START=true` 仅在数据库尚无快照时生效**：此时会清空全部业务状态
+  （订阅 / 发现 / 待确认 / 媒体库 / 归档账本）。首次初始化完成后建议改为 `false`，
+  或在容器编排里显式关闭，避免数据库文件异常时静默重置。
+
+---
+
 ## 环境变量说明
 
 所有业务集成参数均支持在 **Web 界面「系统设置」中配置并持久化到 SQLite**，以下环境变量可用于首次初始化或容器编排注入：
