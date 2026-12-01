@@ -22,11 +22,13 @@ import {
   listAliDirsReal,
   refreshAliTokenReal,
   resetAliRateLimitState,
+  runWith115Priority,
   searchPanSouReal,
   searchTmdb,
   triggerEmbyRefreshReal,
   uploadEmbyLibraryCoverReal,
   validateServiceUrl,
+  verifyShareLinkAliveReal,
 } from './src/server/drivers.ts';
 import {
   classifyMediaCategory,
@@ -36,7 +38,15 @@ import {
 } from './src/server/matcher.ts';
 import { startBackgroundScheduler } from './src/server/scheduler.ts';
 import { isSafeExternalUrl, store } from './src/server/store.ts';
-import { resolve115DirectUrlReal, verifyPickCodeSig } from './src/server/strm.ts';
+import {
+  isAllowed115HlsHost,
+  resolve115DirectUrlReal,
+  resolve115VideoPlayReal,
+  rewrite115M3u8ToProxy,
+  UA_115_PLAY,
+  verifyHlsTargetUrl,
+  verifyPickCodeSig,
+} from './src/server/strm.ts';
 import {
   buildSampleArchiveNotice,
   sendWecomRichReal,
@@ -186,6 +196,7 @@ async function startServer() {
       p.startsWith('/auth/') ||
       p.startsWith('/ext') ||
       p === '/strm/play' ||
+      p === '/strm/hls' ||
       (req.method === 'GET' && (p.startsWith('/emby/image/') || p === '/emby/poster-proxy'))
     ) {
       next();
@@ -626,7 +637,7 @@ async function startServer() {
       res.status(404).json({ ok: false, msg: '订阅不存在' });
       return;
     }
-    const result = await store.pollSubscriptionReal(sub.id);
+    const result = await runWith115Priority('high', () => store.pollSubscriptionReal(sub.id));
     res.json({ ok: result.ok, msg: result.msg, sub });
   });
 
@@ -640,20 +651,22 @@ async function startServer() {
     const cloud = req.body?.cloud === 'aliyun' ? 'aliyun' : '115';
     const subId = Number(req.body?.sub_id || 0);
     const sub = store.subs.find((s) => s.id === subId);
-    const result = await store.executeTransferReal({
-      subId: sub?.id || 0,
-      tmdbId: Number(req.body?.tmdb_id || sub?.tmdb_id || 0) || undefined,
-      mediaType: req.body?.media_type === 'movie' ? 'movie' : sub?.media_type,
-      subTitle: String(req.body?.title || sub?.official || sub?.title || '手动转存').trim(),
-      year: String(req.body?.year || sub?.year || ''),
-      genres: Array.isArray(req.body?.genres) ? req.body.genres : sub?.genres,
-      region: (req.body?.region as MediaRegion | undefined) || sub?.region,
-      cloud,
-      url,
-      pw: String(req.body?.pw || ''),
-      note: String(req.body?.note || url),
-      score: Number(req.body?.score || 0.92),
-    });
+    const result = await runWith115Priority('high', () =>
+      store.executeTransferReal({
+        subId: sub?.id || 0,
+        tmdbId: Number(req.body?.tmdb_id || sub?.tmdb_id || 0) || undefined,
+        mediaType: req.body?.media_type === 'movie' ? 'movie' : sub?.media_type,
+        subTitle: String(req.body?.title || sub?.official || sub?.title || '手动转存').trim(),
+        year: String(req.body?.year || sub?.year || ''),
+        genres: Array.isArray(req.body?.genres) ? req.body.genres : sub?.genres,
+        region: (req.body?.region as MediaRegion | undefined) || sub?.region,
+        cloud,
+        url,
+        pw: String(req.body?.pw || ''),
+        note: String(req.body?.note || url),
+        score: Number(req.body?.score || 0.92),
+      })
+    );
     if (!result.ok) {
       res.status(502).json({ ok: false, msg: result.msg });
       return;
@@ -662,7 +675,20 @@ async function startServer() {
   });
 
   app.get('/api/pending', (_req, res) => {
-    res.json({ items: store.pending.filter((p) => p.state === 'wait') });
+    res.json({ items: store.getPendingWaitItems() });
+  });
+
+  app.post('/api/pending/check', async (req, res) => {
+    const id = Number(req.body?.id || 0) || undefined;
+    const force = Boolean(req.body?.force);
+    const autoPruneDead = Boolean(req.body?.autoPruneDead);
+    const result = await store.checkPendingLinksReal({ id, force, autoPruneDead });
+    res.json(result);
+  });
+
+  app.post('/api/pending/prune_dead', (_req, res) => {
+    const result = store.pruneDeadPendingReal();
+    res.json(result);
   });
 
   app.post('/api/pending/act', async (req, res) => {
@@ -677,41 +703,92 @@ async function startServer() {
       item.state = 'ignored';
       store.addLog('INFO', '待确认忽略', `已忽略待确认条目 #${item.id}《${item.title}》`);
       store.persist();
-      res.json({ ok: true, msg: '已忽略该候选' });
+      res.json({ ok: true, msg: `已忽略《${item.title}》` });
       return;
     }
-    if (act === 'sub') {
-      const sub = store.addSubscription({
-        tmdb_id: item.tmdb_id || 700000 + item.id,
-        media_type: item.media_type,
-        title: item.title,
-        year: item.year,
-        poster: item.poster,
-      });
-      await store.enrichSubscriptionMetadata(sub);
-      item.sub_id = sub.id;
 
-      // If this companion/franchise folder was already held in 115 staging, archive directly from staging
-      // without re-receiving the entire parent share!
-      if (item.from_staging && store.secrets.cookie115.trim()) {
-        const stgRes = await store.archiveStaging115(false);
+    await runWith115Priority('high', async () => {
+      // Pre-flight live share link check before attempting transfer (unless held in 115 staging)
+      if (!item.from_staging) {
+        const chk = await verifyShareLinkAliveReal({
+          url: item.url,
+          pw: item.pw,
+          cloud: item.cloud,
+          cookie115: store.secrets.cookie115,
+          pansouUrl: store.cfg.pansou_url,
+        });
+        item.link_status = chk.status;
+        item.link_check_msg = chk.msg;
+        item.link_checked_at = Math.floor(Date.now() / 1000);
+        if (chk.status === 'dead') {
+          store.persist();
+          res.status(410).json({
+            ok: false,
+            dead: true,
+            msg: `该分享链接已失效，无法转存：${chk.msg}`,
+          });
+          return;
+        }
+      }
+
+      if (act === 'sub') {
+        const sub = store.addSubscription({
+          tmdb_id: item.tmdb_id || 700000 + item.id,
+          media_type: item.media_type,
+          title: item.title,
+          year: item.year,
+          poster: item.poster,
+        });
+        await store.enrichSubscriptionMetadata(sub);
+        item.sub_id = sub.id;
+
+        if (item.from_staging && store.secrets.cookie115.trim()) {
+          const stgRes = await store.archiveStaging115(false);
+          item.state = 'done';
+          store.persist();
+          res.json({
+            ok: true,
+            msg: `已新增订阅《${sub.official || sub.title}》并整理暂存区：${stgRes.msg}`,
+          });
+          return;
+        }
+
+        const result = await store.executeTransferReal({
+          subId: sub.id,
+          tmdbId: sub.tmdb_id,
+          mediaType: sub.media_type,
+          subTitle: sub.official || sub.title,
+          year: sub.year,
+          genres: sub.genres,
+          region: sub.region,
+          cloud: item.cloud,
+          url: item.url,
+          pw: item.pw,
+          note: item.note,
+          score: item.score,
+        });
+        if (!result.ok) {
+          res.status(502).json({ ok: false, msg: result.msg });
+          return;
+        }
         item.state = 'done';
         store.persist();
         res.json({
           ok: true,
-          msg: `已新增订阅《${sub.official || sub.title}》并整理暂存区：${stgRes.msg}`,
+          msg: `已订阅《${sub.official || sub.title}》并完成归档：${result.record?.archive_path || ''}`,
         });
         return;
       }
 
+      const sub = store.subs.find((s) => s.id === item.sub_id);
       const result = await store.executeTransferReal({
-        subId: sub.id,
-        tmdbId: sub.tmdb_id,
-        mediaType: sub.media_type,
-        subTitle: sub.official || sub.title,
-        year: sub.year,
-        genres: sub.genres,
-        region: sub.region,
+        subId: item.sub_id || 0,
+        tmdbId: item.tmdb_id || sub?.tmdb_id,
+        mediaType: item.media_type,
+        subTitle: item.title,
+        year: item.year,
+        genres: sub?.genres,
+        region: sub?.region,
         cloud: item.cloud,
         url: item.url,
         pw: item.pw,
@@ -724,39 +801,12 @@ async function startServer() {
       }
       item.state = 'done';
       store.persist();
-      res.json({
-        ok: true,
-        msg: `已订阅《${sub.official || sub.title}》并完成归档：${result.record?.archive_path || ''}`,
-      });
-      return;
-    }
-
-    const sub = store.subs.find((s) => s.id === item.sub_id);
-    const result = await store.executeTransferReal({
-      subId: item.sub_id || 0,
-      tmdbId: item.tmdb_id || sub?.tmdb_id,
-      mediaType: item.media_type,
-      subTitle: item.title,
-      year: item.year,
-      genres: sub?.genres,
-      region: sub?.region,
-      cloud: item.cloud,
-      url: item.url,
-      pw: item.pw,
-      note: item.note,
-      score: item.score,
+      res.json({ ok: true, msg: result.msg });
     });
-    if (!result.ok) {
-      res.status(502).json({ ok: false, msg: result.msg });
-      return;
-    }
-    item.state = 'done';
-    store.persist();
-    res.json({ ok: true, msg: result.msg });
   });
 
   app.get('/api/suspect', (_req, res) => {
-    res.json({ items: store.suspects });
+    res.json({ items: store.getEnrichedSuspects() });
   });
 
   app.post('/api/suspect/clear', (req, res) => {
@@ -1126,8 +1176,20 @@ async function startServer() {
   });
 
   // =========================================================================
-  // Built-in STRM 115 302 Direct-Link Playback Accelerator & Full Library Sync
+  // Built-in STRM 115 Online Play HLS Proxy (files/video m3u8 + authenticated .ts proxy)
+  // Solves 115 /files/download "文件大小超出限制" and se=u,ua Cookie+UA anti-hotlink!
   // =========================================================================
+  const getProxyOriginPrefix = (req: express.Request): string => {
+    const host = req.get('host');
+    if (host) {
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+        .split(',')[0]
+        .trim();
+      return `${proto}://${host}`;
+    }
+    return (store.cfg.strm_base_url || '').trim().replace(/\/+$/, '');
+  };
+
   const handleStrmPlay = async (req: express.Request, res: express.Response) => {
     const pc = String(req.query.pc || '').trim();
     const sig = String(req.query.sign || '').trim();
@@ -1135,30 +1197,97 @@ async function startServer() {
       res.status(403).json({ ok: false, error: 'STRM 播放签名无效或已失效' });
       return;
     }
-
-    const ua = String(req.headers['user-agent'] || '').trim();
-    const resolved = await resolve115DirectUrlReal({
-      cookie: store.secrets.cookie115,
-      pickCode: pc,
-      userAgent: ua,
-      cacheMin: store.cfg.strm_cache_min,
-    });
-    if (!resolved.ok || !resolved.url) {
-      res.status(502).json({ ok: false, error: resolved.error || '无法解析 115 播放直链' });
+    if (!store.secrets.cookie115.trim()) {
+      res.status(503).json({ ok: false, error: '未登录 115 网盘，请先在系统设置完成 115 扫码登录' });
       return;
     }
 
-    if (store.cfg.strm_redirect_mode === 'proxy' && (req.method === 'GET' || req.method === 'HEAD')) {
+    // 1. Primary path: 115 Online Play API (/files/video -> master m3u8 + authenticated HLS proxy)
+    const videoInfo = await resolve115VideoPlayReal({
+      cookie: store.secrets.cookie115,
+      pickCode: pc,
+      cacheMin: store.cfg.strm_cache_min,
+    });
+
+    if (videoInfo.ok && videoInfo.videoUrl) {
+      if (req.method === 'HEAD') {
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).end();
+        return;
+      }
+      try {
+        const m3u8Resp = await fetch(videoInfo.videoUrl, {
+          headers: {
+            Cookie: store.secrets.cookie115,
+            'User-Agent': UA_115_PLAY,
+            Referer: 'https://115.com/',
+            Accept: '*/*',
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!m3u8Resp.ok) {
+          res.status(502).json({
+            ok: false,
+            error: `拉取 115 HLS 主播放列表失败 (HTTP ${m3u8Resp.status})，请检查 115 登录状态`,
+          });
+          return;
+        }
+        const m3u8Text = await m3u8Resp.text();
+        if (!m3u8Text.includes('#EXTM3U')) {
+          res.status(502).json({
+            ok: false,
+            error: '115 播放接口未返回有效的 #EXTM3U 播放列表（可能未转码完成或 Cookie 已过期）',
+          });
+          return;
+        }
+        const rewritten = rewrite115M3u8ToProxy({
+          m3u8Text,
+          baseUrl: m3u8Resp.url || videoInfo.videoUrl,
+          proxyOriginPrefix: getProxyOriginPrefix(req),
+          pickCode: pc,
+          pickCodeSig: sig,
+          secret: store.secrets.strm_secret,
+        });
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).send(rewritten);
+        return;
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: `代理 115 HLS 主播放列表异常：${(err as Error).message}`,
+        });
+        return;
+      }
+    }
+
+    // 2. Fallback for small/non-transcoded files (<115MB) via /files/download
+    const directFallback = await resolve115DirectUrlReal({
+      cookie: store.secrets.cookie115,
+      pickCode: pc,
+      userAgent: UA_115_PLAY,
+      cacheMin: store.cfg.strm_cache_min,
+    });
+    if (directFallback.ok && directFallback.url) {
+      if (store.cfg.strm_redirect_mode === '302') {
+        res.setHeader('Cache-Control', 'private, max-age=180');
+        res.redirect(302, directFallback.url);
+        return;
+      }
       const controller = new AbortController();
       res.on('close', () => controller.abort());
       try {
         const headers: Record<string, string> = {
-          'User-Agent': ua || 'Mozilla/5.0',
+          Cookie: store.secrets.cookie115,
+          'User-Agent': UA_115_PLAY,
+          Referer: 'https://115.com/',
         };
         if (typeof req.headers.range === 'string' && req.headers.range) {
           headers.Range = req.headers.range;
         }
-        const upstream = await fetch(resolved.url, {
+        const upstream = await fetch(directFallback.url, {
           method: req.method,
           headers,
           redirect: 'follow',
@@ -1182,22 +1311,135 @@ async function startServer() {
           }
         }
         res.end();
+        return;
       } catch {
-        if (!res.headersSent) {
-          res.status(502).end();
-        } else {
-          res.end();
-        }
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+        return;
       }
+    }
+
+    res.status(videoInfo.notTranscoded ? 503 : 502).json({
+      ok: false,
+      error:
+        videoInfo.error ||
+        directFallback.error ||
+        '无法解析 115 在线播放流（请确认 115 登录有效且云端已完成转码）',
+    });
+  };
+
+  const handleStrmHls = async (req: express.Request, res: express.Response) => {
+    const pc = String(req.query.pc || '').trim();
+    const sig = String(req.query.sign || '').trim();
+    const encodedUrl = String(req.query.u || '').trim();
+    const urlSig = String(req.query.us || '').trim();
+
+    if (!verifyPickCodeSig(pc, sig, store.secrets.strm_secret)) {
+      res.status(403).json({ ok: false, error: 'STRM 播放签名无效' });
+      return;
+    }
+    let targetUrl = '';
+    try {
+      targetUrl = Buffer.from(encodedUrl, 'base64url').toString('utf8');
+    } catch {
+      res.status(400).json({ ok: false, error: '无效的 HLS 分片参数' });
+      return;
+    }
+    if (
+      !isAllowed115HlsHost(targetUrl) ||
+      !verifyHlsTargetUrl(pc, targetUrl, urlSig, store.secrets.strm_secret)
+    ) {
+      res.status(403).json({ ok: false, error: 'HLS 代理地址校验失败' });
       return;
     }
 
-    res.setHeader('Cache-Control', 'private, max-age=180');
-    res.redirect(302, resolved.url);
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+
+    try {
+      const headers: Record<string, string> = {
+        Cookie: store.secrets.cookie115,
+        'User-Agent': UA_115_PLAY,
+        Referer: 'https://115.com/',
+        Accept: '*/*',
+      };
+      if (typeof req.headers.range === 'string' && req.headers.range) {
+        headers.Range = req.headers.range;
+      }
+      const upstream = await fetch(targetUrl, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers,
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+
+      const contentType = String(upstream.headers.get('content-type') || '');
+      const pathname = (() => {
+        try {
+          return new URL(upstream.url || targetUrl).pathname.toLowerCase();
+        } catch {
+          return '';
+        }
+      })();
+      const isPlaylist =
+        pathname.endsWith('.m3u8') || /mpegurl|m3u8/i.test(contentType);
+
+      if (isPlaylist) {
+        if (!upstream.ok) {
+          res.status(upstream.status).end();
+          return;
+        }
+        if (req.method === 'HEAD') {
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+          res.status(200).end();
+          return;
+        }
+        const text = await upstream.text();
+        const rewritten = rewrite115M3u8ToProxy({
+          m3u8Text: text,
+          baseUrl: upstream.url || targetUrl,
+          proxyOriginPrefix: getProxyOriginPrefix(req),
+          pickCode: pc,
+          pickCodeSig: sig,
+          secret: store.secrets.strm_secret,
+        });
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).send(rewritten);
+        return;
+      }
+
+      res.status(upstream.status);
+      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      if (req.method === 'HEAD' || !upstream.body) {
+        res.end();
+        return;
+      }
+      const reader = upstream.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!res.write(Buffer.from(value))) {
+          await new Promise<void>((resolve) => res.once('drain', resolve));
+        }
+      }
+      res.end();
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else {
+        res.end();
+      }
+    }
   };
 
   app.get('/api/strm/play', handleStrmPlay);
   app.head('/api/strm/play', handleStrmPlay);
+  app.get('/api/strm/hls', handleStrmHls);
+  app.head('/api/strm/hls', handleStrmHls);
 
   app.post('/api/strm/sync', async (_req, res) => {
     const result = await store.syncStrmLibraryReal();
@@ -1399,7 +1641,7 @@ async function startServer() {
 
   app.post('/api/staging/archive', async (req, res) => {
     const dry = Boolean(req.body?.dry);
-    const result = await store.archiveStaging115(dry);
+    const result = await runWith115Priority('high', () => store.archiveStaging115(dry));
     res.status(result.ok ? 200 : 400).json(result);
   });
 
@@ -1408,23 +1650,25 @@ async function startServer() {
     let removedTotal = 0;
     let ok = true;
 
-    if (store.secrets.cookie115.trim()) {
-      const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
-      parts.push(cleaned.msg);
-      removedTotal += cleaned.removed;
-      if (!cleaned.ok) ok = false;
+    await runWith115Priority('high', async () => {
+      if (store.secrets.cookie115.trim()) {
+        const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+        parts.push(cleaned.msg);
+        removedTotal += cleaned.removed;
+        if (!cleaned.ok) ok = false;
 
-      const expiredClean = await store.clean115ExpiredStagingNow();
-      parts.push(expiredClean.msg);
-      removedTotal += expiredClean.removed;
-      if (!expiredClean.ok) ok = false;
-    }
-    if (store.secrets.ali_refresh_token.trim()) {
-      const aliClean = await store.cleanAliTempNow();
-      parts.push(aliClean.msg);
-      removedTotal += aliClean.removed;
-      if (!aliClean.ok) ok = false;
-    }
+        const expiredClean = await store.clean115ExpiredStagingNow();
+        parts.push(expiredClean.msg);
+        removedTotal += expiredClean.removed;
+        if (!expiredClean.ok) ok = false;
+      }
+      if (store.secrets.ali_refresh_token.trim()) {
+        const aliClean = await store.cleanAliTempNow();
+        parts.push(aliClean.msg);
+        removedTotal += aliClean.removed;
+        if (!aliClean.ok) ok = false;
+      }
+    });
     if (parts.length === 0) {
       parts.push('未登录 115 或阿里云盘，请先在「网盘与分类路径」扫码登录后执行清理');
     }
@@ -1436,13 +1680,12 @@ async function startServer() {
   });
 
   app.post('/api/staging/merge_dupes', async (_req, res) => {
-    const result = await store.merge115DuplicateFolders();
+    const result = await runWith115Priority('high', () => store.merge115DuplicateFolders());
     res.status(result.ok ? 200 : 400).json(result);
   });
 
-  app.post('/api/library/rectify/scan', async (req, res) => {
-    const rawRoots = Array.isArray(req.body?.targetRoots) ? req.body.targetRoots : [];
-    const targetRoots = rawRoots
+  const parseRectifyRoots = (rawRoots: unknown) =>
+    (Array.isArray(rawRoots) ? rawRoots : [])
       .filter((r: unknown) => r && typeof r === 'object')
       .map((r: { cid?: unknown; path?: unknown }) => ({
         cid: String(r.cid || '').trim(),
@@ -1450,6 +1693,32 @@ async function startServer() {
       }))
       .filter((r: { cid: string }) => Boolean(r.cid))
       .slice(0, 20);
+
+  app.get('/api/library/rectify/status', (_req, res) => {
+    res.json({ ok: true, task: store.getLibraryRectifyTaskState() });
+  });
+
+  app.post('/api/library/rectify/scan/start', (req, res) => {
+    const targetRoots = parseRectifyRoots(req.body?.targetRoots);
+    const started = store.startLibraryRectifyScan(targetRoots.length > 0 ? targetRoots : undefined);
+    res.json(started);
+  });
+
+  app.post('/api/library/rectify/apply/start', (req, res) => {
+    const scanId = String(req.body?.scanId || '').trim();
+    const itemIds = Array.isArray(req.body?.itemIds)
+      ? req.body.itemIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+      : [];
+    const started = store.startLibraryRectifyApply(scanId, itemIds);
+    res.status(started.ok ? 200 : 400).json(started);
+  });
+
+  app.post('/api/library/rectify/cancel', (_req, res) => {
+    res.json(store.cancelLibraryRectifyTask());
+  });
+
+  app.post('/api/library/rectify/scan', async (req, res) => {
+    const targetRoots = parseRectifyRoots(req.body?.targetRoots);
     const result = await store.scanLibraryRectify115(targetRoots.length > 0 ? targetRoots : undefined);
     res.status(result.ok ? 200 : 400).json(result);
   });
@@ -1466,7 +1735,9 @@ async function startServer() {
   app.get('/api/115/dirs', async (req, res) => {
     const cid = String(req.query.cid || '0');
     if (store.secrets.cookie115.trim()) {
-      const live = await list115DirsReal(store.secrets.cookie115, cid);
+      const live = await runWith115Priority('high', () =>
+        list115DirsReal(store.secrets.cookie115, cid)
+      );
       if (live.ok) {
         res.json({ ok: true, cid, dirs: live.dirs, live: true });
         return;
@@ -1982,8 +2253,10 @@ async function startServer() {
     strmApp.get('/api/health', (_req, res) => res.json({ ok: true, service: 'cloudsub-strm' }));
     strmApp.get('/api/strm/play', handleStrmPlay);
     strmApp.head('/api/strm/play', handleStrmPlay);
+    strmApp.get('/api/strm/hls', handleStrmHls);
+    strmApp.head('/api/strm/hls', handleStrmHls);
     strmApp.listen(STRM_PORT, '0.0.0.0', () => {
-      console.log(`[CloudSub] Dedicated STRM 302 playback server listening on http://0.0.0.0:${STRM_PORT}`);
+      console.log(`[CloudSub] Dedicated STRM HLS proxy server listening on http://0.0.0.0:${STRM_PORT}`);
     });
   }
 }

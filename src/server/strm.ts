@@ -20,6 +20,8 @@ export interface StrmManifestEntry {
   syncedAt: number;
 }
 
+export const UA_115_PLAY = UA_115;
+
 interface DirectLinkCacheEntry {
   url: string;
   fileName: string;
@@ -27,7 +29,16 @@ interface DirectLinkCacheEntry {
   expiresAt: number;
 }
 
+interface VideoPlayCacheEntry {
+  videoUrl: string;
+  fileName: string;
+  fileSize: number;
+  definitions: Record<string, string>;
+  expiresAt: number;
+}
+
 const directLinkCache = new Map<string, DirectLinkCacheEntry>();
+const videoPlayCache = new Map<string, VideoPlayCacheEntry>();
 
 export function isValidPickCode(pc: string): boolean {
   return PICKCODE_RE.test(pc.trim());
@@ -47,6 +58,85 @@ export function verifyPickCodeSig(pickCode: string, sig: string, secret: string)
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(sig.trim(), 'utf8');
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+export function signHlsTargetUrl(pickCode: string, targetUrl: string, secret: string): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`hls:${pickCode.trim()}:${targetUrl}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+export function verifyHlsTargetUrl(
+  pickCode: string,
+  targetUrl: string,
+  sig: string,
+  secret: string
+): boolean {
+  if (!isValidPickCode(pickCode) || !targetUrl || !sig || !secret) return false;
+  const expected = signHlsTargetUrl(pickCode, targetUrl, secret);
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(sig.trim(), 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+export function isAllowed115HlsHost(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === '115.com' ||
+      host.endsWith('.115.com') ||
+      host === '115cdn.com' ||
+      host.endsWith('.115cdn.com') ||
+      host.endsWith('.115cdn.net')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rewrites all stream/segment/key URIs inside a 115 HLS (.m3u8) playlist so Emby / players
+ * fetch every variant playlist and .ts/.m4s segment through CloudSub's authenticated proxy
+ * (which attaches the 115 Cookie + fixed 115Browser UA required by 115's se=u,ua CDN check).
+ */
+export function rewrite115M3u8ToProxy(params: {
+  m3u8Text: string;
+  baseUrl: string;
+  proxyOriginPrefix: string;
+  pickCode: string;
+  pickCodeSig: string;
+  secret: string;
+}): string {
+  const { m3u8Text, baseUrl, proxyOriginPrefix, pickCode, pickCodeSig, secret } = params;
+  const makeProxyUrl = (rawRef: string): string => {
+    try {
+      const resolved = new URL(rawRef.trim(), baseUrl).toString();
+      if (!isAllowed115HlsHost(resolved)) return rawRef;
+      const u = Buffer.from(resolved, 'utf8').toString('base64url');
+      const us = signHlsTargetUrl(pickCode, resolved, secret);
+      const qs = new URLSearchParams({ pc: pickCode, sign: pickCodeSig, u, us });
+      return `${proxyOriginPrefix}/api/strm/hls?${qs.toString()}`;
+    } catch {
+      return rawRef;
+    }
+  };
+
+  return m3u8Text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        // Rewrite URI="..." attributes inside #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA, etc.
+        return line.replace(/URI="([^"]+)"/g, (_m, uri: string) => `URI="${makeProxyUrl(uri)}"`);
+      }
+      return makeProxyUrl(trimmed);
+    })
+    .join('\n');
 }
 
 export function sanitizeFsSegment(raw: string): string {
@@ -364,6 +454,119 @@ export async function resolve115DirectUrlReal(params: {
       url: entry.url,
       fileName: entry.fileName,
       fileSize: entry.fileSize,
+      cached: false,
+    };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+/**
+ * Resolves a real 115 online video playback playlist URL via webapi.115.com/files/video.
+ * Unlike /files/download (which rejects large files with "文件大小超出限制，请使用115电脑端下载"),
+ * /files/video returns an HLS master m3u8 (1080P/4K/HDR) for arbitrarily large video files.
+ * Always uses fixed UA_115 because 115 CDN validates userid + UA (se=u,ua) on downstream m3u8/ts fetches.
+ */
+export async function resolve115VideoPlayReal(params: {
+  cookie: string;
+  pickCode: string;
+  cacheMin?: number;
+}): Promise<{
+  ok: boolean;
+  videoUrl?: string;
+  fileName?: string;
+  fileSize?: number;
+  definitions?: Record<string, string>;
+  cached?: boolean;
+  notTranscoded?: boolean;
+  error?: string;
+}> {
+  const pc = params.pickCode.trim();
+  if (!isValidPickCode(pc)) {
+    return { ok: false, error: '无效的文件 pickcode' };
+  }
+  if (!params.cookie.trim()) {
+    return { ok: false, error: '未登录 115 网盘，无法解析播放地址' };
+  }
+
+  const now = Date.now();
+  const hit = videoPlayCache.get(pc);
+  if (hit && hit.expiresAt > now) {
+    return {
+      ok: true,
+      videoUrl: hit.videoUrl,
+      fileName: hit.fileName,
+      fileSize: hit.fileSize,
+      definitions: hit.definitions,
+      cached: true,
+    };
+  }
+
+  try {
+    const qs = new URLSearchParams({ pickcode: pc });
+    const res = await fetch(`https://webapi.115.com/files/video?${qs.toString()}`, {
+      headers: {
+        Cookie: params.cookie,
+        'User-Agent': UA_115,
+        Referer: 'https://115.com/',
+        Accept: 'application/json, text/plain, */*',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const json = (await res.json().catch(() => null)) as {
+      state?: boolean;
+      video_url?: string;
+      file_name?: string;
+      file_size?: number | string;
+      file_status?: number | string;
+      definition_list?: Record<string, string>;
+      msg?: string;
+      error?: string;
+    } | null;
+
+    if (!json?.state) {
+      return {
+        ok: false,
+        error: json?.msg || json?.error || `115 播放接口返回失败 (HTTP ${res.status})`,
+      };
+    }
+
+    const videoUrl = String(json.video_url || '').trim();
+    if (!videoUrl) {
+      const statusNum = Number(json.file_status ?? 0);
+      return {
+        ok: false,
+        notTranscoded: statusNum !== 1,
+        error:
+          statusNum !== 1
+            ? '115 云端视频仍在转码或暂未生成在线播放流（请稍后重试）'
+            : '115 播放接口未返回 m3u8 地址',
+      };
+    }
+
+    const ttlMs = Math.max(5, Math.min(90, Number(params.cacheMin || 30))) * 60 * 1000;
+    const entry: VideoPlayCacheEntry = {
+      videoUrl,
+      fileName: String(json.file_name || ''),
+      fileSize: Number(json.file_size || 0),
+      definitions: json.definition_list && typeof json.definition_list === 'object' ? json.definition_list : {},
+      expiresAt: now + ttlMs,
+    };
+    videoPlayCache.set(pc, entry);
+
+    if (videoPlayCache.size > 2000) {
+      for (const [k, v] of videoPlayCache.entries()) {
+        if (v.expiresAt <= now) videoPlayCache.delete(k);
+      }
+    }
+
+    return {
+      ok: true,
+      videoUrl: entry.videoUrl,
+      fileName: entry.fileName,
+      fileSize: entry.fileSize,
+      definitions: entry.definitions,
       cached: false,
     };
   } catch (err) {

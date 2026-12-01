@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import type {
   CloudDirItem,
@@ -575,10 +576,10 @@ export async function searchPanSouReal(params: {
       }
     }
 
-    // Optional link liveness check for top 15 candidates
+    // Optional link liveness check for top 30 candidates
     if (params.checkLinks && rawList.length > 0) {
       try {
-        const head = rawList.slice(0, 15);
+        const head = rawList.slice(0, 30);
         const checkResp = await fetch(`${base}/api/check/links`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'User-Agent': UA_WEB },
@@ -619,6 +620,197 @@ export async function searchPanSouReal(params: {
   }
 }
 
+export function isValidCloudShareUrl(url: string): boolean {
+  const raw = String(url || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    const is115 =
+      (host === '115.com' ||
+        host.endsWith('.115.com') ||
+        host === '115cdn.com' ||
+        host.endsWith('.115cdn.com') ||
+        host === 'anxia.com' ||
+        host.endsWith('.anxia.com')) &&
+      /\/(?:s|sw)\/[A-Za-z0-9]+/.test(parsed.pathname);
+    const isAli =
+      (host === 'alipan.com' ||
+        host.endsWith('.alipan.com') ||
+        host === 'aliyundrive.com' ||
+        host.endsWith('.aliyundrive.com')) &&
+      /\/s\/[A-Za-z0-9]+/.test(parsed.pathname);
+    return is115 || isAli;
+  } catch {
+    return false;
+  }
+}
+
+function parseAliShareIdFromUrl(url: string): string | null {
+  const m = String(url || '').match(/(?:aliyundrive\.com|alipan\.com)\/s\/([A-Za-z0-9]+)/i);
+  return m ? m[1] : null;
+}
+
+/**
+ * Directly checks whether a 115 or Aliyun Drive share link is alive without saving/transferring files.
+ * Rejects non-cloud URLs (e.g. themoviedb.org) immediately as dead/invalid.
+ */
+export async function verifyShareLinkAliveReal(params: {
+  url: string;
+  pw?: string;
+  cloud?: '115' | 'aliyun';
+  cookie115?: string;
+  pansouUrl?: string;
+}): Promise<{
+  status: 'ok' | 'dead' | 'unknown';
+  msg: string;
+  shareTitle?: string;
+}> {
+  const rawUrl = String(params.url || '').trim();
+  if (!rawUrl || !isValidCloudShareUrl(rawUrl)) {
+    return { status: 'dead', msg: '非有效 115/阿里云盘分享链接' };
+  }
+
+  const is115 =
+    /(?:115\.com|115cdn\.com|anxia\.com)\/(?:s|sw)\//i.test(rawUrl) || params.cloud === '115';
+  const aliShareId = parseAliShareIdFromUrl(rawUrl);
+
+  // 1. Aliyun Drive anonymous share info probe (fast, no auth required)
+  if (aliShareId) {
+    try {
+      const resp = await fetch('https://api.alipan.com/adrive/v3/share_link/get_share_by_anonymous', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': UA_WEB,
+          Referer: 'https://www.alipan.com/',
+        },
+        body: JSON.stringify({ share_id: aliShareId }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = (await resp.json().catch(() => null)) as {
+        share_name?: string;
+        display_name?: string;
+        expiration?: string;
+        code?: string;
+        message?: string;
+      } | null;
+
+      if (resp.ok && json && (json.share_name || json.display_name)) {
+        if (json.expiration) {
+          const expMs = Date.parse(json.expiration);
+          if (Number.isFinite(expMs) && expMs < Date.now()) {
+            return { status: 'dead', msg: '阿里云盘分享已过期' };
+          }
+        }
+        return {
+          status: 'ok',
+          msg: '阿里云盘链接有效',
+          shareTitle: json.share_name || json.display_name || '',
+        };
+      }
+
+      const code = String(json?.code || '');
+      const msgText = String(json?.message || '');
+      if (
+        resp.status === 404 ||
+        /ShareLink\.(Cancelled|Expired|Forbidden|NotFound)|NotFound\.ShareLink|cancelled|expired|not\s*found/i.test(
+          `${code} ${msgText}`
+        )
+      ) {
+        return {
+          status: 'dead',
+          msg: msgText ? `阿里云盘链接失效：${msgText}` : '阿里云盘分享已取消或过期',
+        };
+      }
+      return { status: 'unknown', msg: msgText || `阿里云盘验活暂不可达 (HTTP ${resp.status})` };
+    } catch (err) {
+      return { status: 'unknown', msg: `阿里云盘验活超时：${(err as Error).message}` };
+    }
+  }
+
+  // 2. 115 Share snap read-only probe
+  if (is115) {
+    const parsed115 = parse115ShareUrl(rawUrl);
+    if (!parsed115) {
+      return { status: 'dead', msg: '115 分享链接格式无效' };
+    }
+    const receiveCode = (params.pw || parsed115.pw || '').trim();
+    const qs = new URLSearchParams({
+      share_code: parsed115.code,
+      receive_code: receiveCode,
+      offset: '0',
+      limit: '1',
+      cid: '',
+    });
+    const headers: Record<string, string> = {
+      'User-Agent': UA_115,
+      Referer: 'https://115.com/',
+      Accept: 'application/json, text/plain, */*',
+    };
+    if (params.cookie115?.trim()) {
+      headers.Cookie = params.cookie115.trim();
+    }
+
+    const req = await p115FetchJsonGuarded<{
+      state?: boolean;
+      errno?: number;
+      error?: string;
+      data?: {
+        count?: number;
+        shareinfo?: { share_title?: string; share_state?: number };
+      };
+    }>(
+      `https://webapi.115.com/share/snap?${qs.toString()}`,
+      {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(10000),
+      },
+      { minGapMs: 450 }
+    );
+
+    if (!req.ok) {
+      return {
+        status: 'unknown',
+        msg: req.rateLimited ? '115 频率保护冷却中，稍后再验活' : `115 验活暂不可达：${req.error}`,
+      };
+    }
+
+    const json = req.json;
+    if (json?.state === true) {
+      const cnt = Number(json.data?.count || 0);
+      const title = String(json.data?.shareinfo?.share_title || '');
+      return {
+        status: 'ok',
+        msg: cnt > 0 ? `115 分享有效（共 ${cnt} 项）` : '115 分享链接有效',
+        shareTitle: title,
+      };
+    }
+
+    const errText = String(json?.error || '');
+    const errno = Number(json?.errno || 0);
+    if (
+      /已取消|已过期|已删除|违规|不存在|失效|关闭|审核未通过|分享链接无效|访问码错误|提取码/i.test(errText) ||
+      errno === 4100012 ||
+      errno === 4100013 ||
+      errno === 4100014 ||
+      errno === 4100018 ||
+      errno === 4100020 ||
+      errno === 4100024
+    ) {
+      return { status: 'dead', msg: errText || `115 分享已失效 (errno=${errno})` };
+    }
+    if (/请输入访问码|访问码/.test(errText) && !receiveCode) {
+      return { status: 'unknown', msg: '需要提取码才能验活' };
+    }
+    return { status: 'unknown', msg: errText || '115 验活状态未知' };
+  }
+
+  return { status: 'unknown', msg: '暂不支持该网盘类型验活' };
+}
+
 // ============================================================================
 // 3. 115 Netdisk Real File / Folder / Share Receive / Rename / Move Driver
 // ============================================================================
@@ -643,13 +835,66 @@ export interface P115FileEntry {
 const dirCidCache = new Map<string, { cid: string; expAt: number }>();
 const dirLockChains = new Map<string, Promise<unknown>>();
 
-// Global 115 API rate limiter & risk-control exponential backoff
+// Global 115 API 2-tier priority rate limiter & risk-control exponential backoff
+// Interactive user clicks ('high') always jump ahead of background scheduler jobs ('normal').
 const P115_MIN_GAP_MS = 850;
-const P115_JITTER_MS = 220;
-let p115QueueChain: Promise<void> = Promise.resolve();
+const P115_HIGH_GAP_MS = 520;
+const P115_JITTER_MS = 200;
+const p115PriorityStore = new AsyncLocalStorage<'high' | 'normal'>();
+
+interface P115QueueTicket {
+  gap: number;
+  priority: 'high' | 'normal';
+  resolve: () => void;
+}
+const p115HighQueue: P115QueueTicket[] = [];
+const p115NormalQueue: P115QueueTicket[] = [];
+let p115Draining = false;
 let p115LastReqAt = 0;
 let p115BackoffUntil = 0;
 let p115RiskHits = 0;
+
+export function runWith115Priority<T>(priority: 'high' | 'normal', fn: () => Promise<T>): Promise<T> {
+  return p115PriorityStore.run(priority, fn);
+}
+
+export function get115QueueStats(): {
+  highQueued: number;
+  normalQueued: number;
+  backoffRemainingSec: number;
+} {
+  return {
+    highQueued: p115HighQueue.length,
+    normalQueued: p115NormalQueue.length,
+    backoffRemainingSec: Math.max(0, Math.ceil((p115BackoffUntil - Date.now()) / 1000)),
+  };
+}
+
+async function drainP115Queue(): Promise<void> {
+  if (p115Draining) return;
+  p115Draining = true;
+  try {
+    while (p115HighQueue.length > 0 || p115NormalQueue.length > 0) {
+      const ticket = p115HighQueue.shift() || p115NormalQueue.shift();
+      if (!ticket) break;
+      const now = Date.now();
+      const jitter = Math.floor(
+        Math.random() * (ticket.priority === 'high' ? Math.floor(P115_JITTER_MS / 2) : P115_JITTER_MS)
+      );
+      const waitMs = p115LastReqAt + ticket.gap + jitter - now;
+      if (waitMs > 0) {
+        await sleep(waitMs);
+      }
+      p115LastReqAt = Date.now();
+      ticket.resolve();
+    }
+  } finally {
+    p115Draining = false;
+    if (p115HighQueue.length > 0 || p115NormalQueue.length > 0) {
+      void drainP115Queue();
+    }
+  }
+}
 
 const P115_RISK_ERRNOS = new Set([990001, 990002, 50038, 405, 429]);
 const P115_RISK_MSG_RE = /频繁|风控|异常访问|人机验证|安全验证|请稍后再试|too\s*many|rate\s*limit/i;
@@ -697,7 +942,7 @@ function trigger115RiskBackoff(reason: string): { ok: false; rateLimited: true; 
 export async function p115FetchJsonGuarded<T extends Record<string, unknown>>(
   url: string,
   init: RequestInit,
-  opts?: { minGapMs?: number }
+  opts?: { minGapMs?: number; priority?: 'high' | 'normal' }
 ): Promise<{ ok: true; status: number; json: T | null } | { ok: false; rateLimited?: boolean; error: string }> {
   const nowCheck = Date.now();
   if (nowCheck < p115BackoffUntil) {
@@ -709,18 +954,19 @@ export async function p115FetchJsonGuarded<T extends Record<string, unknown>>(
     };
   }
 
-  const gap = Math.max(250, opts?.minGapMs ?? P115_MIN_GAP_MS);
-  const waitSlot = p115QueueChain.then(async () => {
-    const now = Date.now();
-    const jitter = Math.floor(Math.random() * P115_JITTER_MS);
-    const waitMs = p115LastReqAt + gap + jitter - now;
-    if (waitMs > 0) {
-      await sleep(waitMs);
+  const priority = opts?.priority || p115PriorityStore.getStore() || 'normal';
+  const defaultGap = priority === 'high' ? P115_HIGH_GAP_MS : P115_MIN_GAP_MS;
+  const gap = Math.max(250, opts?.minGapMs ?? defaultGap);
+
+  await new Promise<void>((resolve) => {
+    const ticket: P115QueueTicket = { gap, priority, resolve };
+    if (priority === 'high') {
+      p115HighQueue.push(ticket);
+    } else {
+      p115NormalQueue.push(ticket);
     }
-    p115LastReqAt = Date.now();
+    void drainP115Queue();
   });
-  p115QueueChain = waitSlot.catch(() => {});
-  await waitSlot;
 
   // Re-check backoff after waiting in queue in case an earlier queued call tripped risk control
   if (Date.now() < p115BackoffUntil) {
@@ -2818,6 +3064,16 @@ export async function scan115LibraryAuditReal(params: {
   tmdbApiKey?: string;
   customReplaceRules?: Array<[string, string]>;
   protectedStagingFolders?: string[];
+  onProgress?: (p: {
+    stage: string;
+    currentPath: string;
+    scannedDirs: number;
+    scannedShows: number;
+    scannedVideos: number;
+    foundIssues: number;
+    event?: string;
+  }) => void;
+  shouldCancel?: () => boolean;
 }): Promise<{
   ok: boolean;
   scannedRoots: LibraryRectifyTargetRoot[];
@@ -2825,6 +3081,7 @@ export async function scan115LibraryAuditReal(params: {
   scannedShows: number;
   scannedVideos: number;
   rateLimited: boolean;
+  cancelled?: boolean;
   items: LibraryRectifyItem[];
   plans: Record<string, LibraryRectifyExecPlan>;
   msg: string;
@@ -2863,12 +3120,37 @@ export async function scan115LibraryAuditReal(params: {
   let scannedVideos = 0;
   let seq = 0;
   let rateLimitErr = '';
+  let cancelled = false;
   const MAX_DIRS = 240;
+
+  const emitProgress = (stage: string, currentPath: string, event?: string) => {
+    try {
+      params.onProgress?.({
+        stage,
+        currentPath,
+        scannedDirs,
+        scannedShows,
+        scannedVideos,
+        foundIssues: items.length,
+        event,
+      });
+    } catch {
+      // ignore progress hook error
+    }
+  };
+
+  const isCancelled = (): boolean => {
+    if (!cancelled && params.shouldCancel?.()) {
+      cancelled = true;
+    }
+    return cancelled;
+  };
 
   const addIssue = (item: Omit<LibraryRectifyItem, 'id'>, plan: LibraryRectifyExecPlan) => {
     const id = `rect_${++seq}`;
     items.push({ id, ...item });
     plans[id] = plan;
+    emitProgress('检出异常待核验', item.currentPath, `检出 [${item.actionLabel}] ${item.title}`);
   };
 
   interface ResolvedShowMeta {
@@ -3104,6 +3386,8 @@ export async function scan115LibraryAuditReal(params: {
     const folderBatches: Array<{
       folderCid: string;
       folderPath: string;
+      isSeasonSubdir: boolean;
+      subDirName?: string;
       videos: P115FileEntry[];
       subtitles: P115FileEntry[];
     }> = [];
@@ -3116,6 +3400,7 @@ export async function scan115LibraryAuditReal(params: {
       folderBatches.push({
         folderCid: showCid,
         folderPath: currentPathStr,
+        isSeasonSubdir: false,
         videos: directVideos,
         subtitles: directSubs,
       });
@@ -3194,6 +3479,8 @@ export async function scan115LibraryAuditReal(params: {
       folderBatches.push({
         folderCid: sd.fid,
         folderPath: `${currentPathStr}/${sd.name}`,
+        isSeasonSubdir: SEASON_FOLDER_RE.test(sd.name),
+        subDirName: sd.name,
         videos: vids,
         subtitles: subsList,
       });
@@ -3202,8 +3489,20 @@ export async function scan115LibraryAuditReal(params: {
     const allVideos = folderBatches.flatMap((b) => b.videos);
     scannedVideos += allVideos.length;
 
+    const currentRelPre = getRelSegmentsFromLibrary(fullPathSegs);
+    const inMovieCat = Boolean(
+      currentRelPre &&
+        currentRelPre.length >= 1 &&
+        (currentRelPre[0].toLowerCase() === (params.categoryDirs.movie || '电影').toLowerCase() ||
+          currentRelPre[0] === '电影')
+    );
+    const onlySingleSeason00 =
+      allVideos.length <= 1 &&
+      subDirs.length > 0 &&
+      subDirs.every((d) => /^season\s*0*0$/i.test(d.name) || /^specials$/i.test(d.name));
     const hasEpisodicFiles = allVideos.some((v) => /S\d{1,2}\s*E\d{1,4}|第\s*\d+\s*[集话]|EP\s*\d{1,3}/i.test(v.name));
-    const hasEpisodicContent = hasSeasonDirs || hasEpisodicFiles;
+    const hasEpisodicContent =
+      (hasSeasonDirs || hasEpisodicFiles) && !(inMovieCat && allVideos.length <= 1) && !onlySingleSeason00;
 
     const meta = await resolveShowMeta(showName, hasEpisodicContent);
     if (!meta) return;
@@ -3436,6 +3735,71 @@ export async function scan115LibraryAuditReal(params: {
         }
       }
 
+      // Check 2.5: Movie files trapped inside an extra Season XX folder or carrying bogus - S00E01 suffixes
+      if (meta.mediaType === 'movie') {
+        for (const vid of batch.videos) {
+          if (flaggedFids.has(vid.fid)) continue;
+          const hasBogusSeasonEp = /\s*-\s*S0*\d{1,2}E\d{1,3}\b/i.test(vid.name);
+          if (!batch.isSeasonSubdir && !hasBogusSeasonEp) continue;
+
+          const ext = vid.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+          const ev = evaluateMatchAndNaming({
+            subTitle: meta.title,
+            alias: meta.alias,
+            subYear: meta.year,
+            tmdbId: meta.tmdbId,
+            mediaType: 'movie',
+            genres: meta.genres,
+            region: meta.region,
+            categoryOverride: meta.categoryOverride,
+            overview: meta.overview,
+            categoryDirs: params.categoryDirs,
+            note: vid.name,
+            fileNameOnly: vid.name,
+            ext: ext.replace(/^\./, ''),
+            customReplaceRules: params.customReplaceRules,
+          });
+          const vidStem = vid.name.replace(VIDEO_EXT_RE, '').toLowerCase();
+          const siblingSubs = batch.subtitles.filter((s) => {
+            const { stem } = extractSubtitleLangAndExt(s.name);
+            const low = stem.toLowerCase();
+            return low === vidStem || low.startsWith(`${vidStem}.`);
+          });
+          const finalStem = ev.formatted_file.replace(/\.[A-Za-z0-9]{2,5}$/, '');
+          const renames: Array<{ fid: string; newName: string }> = [];
+          if (ev.formatted_file !== vid.name) {
+            renames.push({ fid: vid.fid, newName: ev.formatted_file });
+          }
+          for (const subFile of siblingSubs) {
+            const { suffix } = extractSubtitleLangAndExt(subFile.name);
+            const newSubName = `${finalStem}${suffix}`;
+            if (newSubName !== subFile.name) renames.push({ fid: subFile.fid, newName: newSubName });
+          }
+          flaggedFids.add(vid.fid);
+          addIssue(
+            {
+              kind: 'misclassified_dir',
+              severity: 'high',
+              title: batch.isSeasonSubdir ? `${meta.title} / ${batch.subDirName}` : `${meta.title} · 电影命名矫正`,
+              currentPath: `${batch.folderPath}/${vid.name}`,
+              targetPath: `/${[...libRootSegs, ...expectedRel, ev.formatted_file].join('/')}`,
+              actionLabel: batch.isSeasonSubdir ? '去除多余季目录' : '去除分集后缀',
+              reason: batch.isSeasonSubdir
+                ? `电影「${meta.title}」不应包含「${batch.subDirName}」季目录与特别篇编号，将移回电影目录并还原标准电影命名，同时清理空季目录`
+                : `电影「${meta.title}」文件名误带特别篇/分集编号，将还原标准电影命名`,
+              selectedByDefault: true,
+            },
+            {
+              op: 'route_video_to_sub',
+              fids: [vid.fid, ...siblingSubs.map((s) => s.fid)],
+              parentCid: batch.folderCid,
+              renames,
+              targetSegments: expectedRel,
+            }
+          );
+        }
+      }
+
       // Check 3: Duplicate episodes (lower-quality versions) in same folder
       const remainingVideos = batch.videos.filter((v) => !flaggedFids.has(v.fid));
       if (remainingVideos.length >= 2) {
@@ -3483,14 +3847,17 @@ export async function scan115LibraryAuditReal(params: {
     fullPathSegs: string[],
     relDepth: number
   ) => {
-    if (rateLimitErr || relDepth > 4 || scannedDirs >= MAX_DIRS) return;
+    if (rateLimitErr || isCancelled() || relDepth > 4 || scannedDirs >= MAX_DIRS) return;
     if (visitedCids.has(cid)) return;
     visitedCids.add(cid);
     scannedDirs += 1;
+    const displayPath = fullPathSegs.length > 0 ? '/' + fullPathSegs.join('/') : '/';
+    emitProgress('高优先级扫描 115 目录', displayPath);
 
     const listed = await list115AllFilesReal(params.cookie, cid, 500);
     if (listed.rateLimited) {
       rateLimitErr = listed.error || '115 触发频率保护';
+      emitProgress('触发 115 频率保护', displayPath, rateLimitErr);
       return;
     }
     if (!listed.ok) return;
@@ -3741,14 +4108,15 @@ export async function scan115LibraryAuditReal(params: {
 
     // Recurse into non-duplicate child directories
     for (const d of dirs) {
-      if (rateLimitErr || scannedDirs >= MAX_DIRS) break;
+      if (rateLimitErr || isCancelled() || scannedDirs >= MAX_DIRS) break;
       if (dupSkip.has(d.fid) || isScrapedJunkDir(d.name)) continue;
       await scanContainer(d.fid, cid, [...fullPathSegs, d.name], relDepth + 1);
     }
   };
 
+  emitProgress('已启动高优先级扫描', effectiveRoots[0]?.path || '/', `准备扫描 ${effectiveRoots.length} 个入口目录`);
   for (const root of effectiveRoots) {
-    if (rateLimitErr || scannedDirs >= MAX_DIRS) break;
+    if (rateLimitErr || isCancelled() || scannedDirs >= MAX_DIRS) break;
     const rootSegs = splitCloudPathSegments(root.path);
     await scanContainer(root.cid, '', rootSegs, 0);
   }
@@ -3758,6 +4126,7 @@ export async function scan115LibraryAuditReal(params: {
   if (
     isDefaultFullScan &&
     !rateLimitErr &&
+    !isCancelled() &&
     stgCid &&
     stgCid !== '0' &&
     stgCid !== libRootCid &&
@@ -3851,11 +4220,13 @@ export async function scan115LibraryAuditReal(params: {
     }
   }
 
-  const msg = rateLimitErr
-    ? `扫描中途触发 115 频率保护（已扫描 ${scannedDirs} 个目录 / ${scannedShows} 部作品，发现 ${items.length} 项待矫正）：${rateLimitErr}`
-    : items.length === 0
-      ? `扫描完成：共检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，未发现需要矫正的异常残留`
-      : `扫描完成：检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，共检出 ${items.length} 项待核验矫正条目`;
+  const msg = cancelled
+    ? `已按你的要求提前停止扫描（已扫 ${scannedDirs} 个目录 / ${scannedShows} 部作品，保留已检出的 ${items.length} 项供核验）`
+    : rateLimitErr
+      ? `扫描中途触发 115 频率保护（已扫描 ${scannedDirs} 个目录 / ${scannedShows} 部作品，发现 ${items.length} 项待矫正）：${rateLimitErr}`
+      : items.length === 0
+        ? `扫描完成：共检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，未发现需要矫正的异常残留`
+        : `扫描完成：检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，共检出 ${items.length} 项待核验矫正条目`;
 
   return {
     ok: !rateLimitErr || items.length > 0 || scannedDirs > 0,
@@ -3864,6 +4235,7 @@ export async function scan115LibraryAuditReal(params: {
     scannedShows,
     scannedVideos,
     rateLimited: Boolean(rateLimitErr),
+    cancelled,
     items,
     plans,
     msg,
@@ -3877,6 +4249,15 @@ export async function apply115LibraryRectifyReal(params: {
   cookie: string;
   libraryRootCid: string;
   selectedItems: Array<{ id: string; title: string; plan: LibraryRectifyExecPlan }>;
+  onProgress?: (p: {
+    stage: string;
+    currentPath: string;
+    done: number;
+    total: number;
+    succeeded: number;
+    failed: number;
+    event?: string;
+  }) => void;
 }): Promise<{
   ok: boolean;
   totalSelected: number;
@@ -3903,6 +4284,23 @@ export async function apply115LibraryRectifyReal(params: {
   let succeeded = 0;
   let failed = 0;
   let rateLimitErr = '';
+  const totalSelected = params.selectedItems.length;
+
+  const emitApplyProgress = (stage: string, currentPath: string, event?: string) => {
+    try {
+      params.onProgress?.({
+        stage,
+        currentPath,
+        done: succeeded + failed,
+        total: totalSelected,
+        succeeded,
+        failed,
+        event,
+      });
+    } catch {
+      // ignore
+    }
+  };
 
   const mergeFolderRecursive = async (srcCid: string, dstCid: string, depth: number): Promise<{ ok: boolean; error?: string }> => {
     if (depth > 4 || srcCid === dstCid) return { ok: true };
@@ -3943,7 +4341,11 @@ export async function apply115LibraryRectifyReal(params: {
     return { ok: true };
   };
 
-  for (const entry of params.selectedItems) {
+  emitApplyProgress('高优先级执行矫正', `共 ${totalSelected} 项`, `开始高优先级执行 ${totalSelected} 项矫正`);
+
+  for (let idx = 0; idx < params.selectedItems.length; idx++) {
+    const entry = params.selectedItems[idx];
+    emitApplyProgress(`高优先级矫正 (${idx + 1}/${totalSelected})`, entry.title);
     if (rateLimitErr) {
       failed += 1;
       results.push({ id: entry.id, ok: false, msg: `因 115 限流暂停未执行：${rateLimitErr}` });
@@ -4082,8 +4484,16 @@ export async function apply115LibraryRectifyReal(params: {
           continue;
         }
       }
+      if (plan.parentCid === ensured.cid) {
+        succeeded += 1;
+        results.push({ id: entry.id, ok: true, msg: `已完成规范重命名（位于「${plan.targetSegments.join('/')}」）` });
+        continue;
+      }
       const mv = await move115Real(params.cookie, plan.fids, ensured.cid);
       if (mv.ok) {
+        if (plan.parentCid && plan.parentCid !== ensured.cid && plan.parentCid !== libRootCid && plan.parentCid !== '0') {
+          candidateEmptyParents.add(plan.parentCid);
+        }
         succeeded += 1;
         results.push({ id: entry.id, ok: true, msg: `已迁移至「${plan.targetSegments.join('/')}」` });
       } else {

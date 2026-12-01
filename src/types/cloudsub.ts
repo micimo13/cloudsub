@@ -105,6 +105,9 @@ export interface PendingItem {
   state: 'wait' | 'done' | 'ignored' | 'failed';
   from_staging?: boolean;
   source_sub_title?: string;
+  link_status?: 'ok' | 'dead' | 'unknown';
+  link_check_msg?: string;
+  link_checked_at?: number;
   created_at: number;
 }
 
@@ -122,6 +125,19 @@ export interface DiscoveredSeriesCandidate {
   fromStaging: boolean;
 }
 
+export interface SuspectCandidateSample {
+  cloud: CloudKind;
+  url: string;
+  pw: string;
+  note: string;
+  datetime?: string;
+  valid?: 'ok' | 'dead' | 'unknown';
+  score: number;
+  failed_gate?: string;
+  failed_detail?: string;
+  gates?: MatcherGate[];
+}
+
 export interface SuspectItem {
   id: number;
   sub_id: number;
@@ -133,6 +149,21 @@ export interface SuspectItem {
   rounds: number;
   reason: string;
   last_note: string;
+  last_url?: string;
+  last_pw?: string;
+  last_cloud?: CloudKind;
+  last_score?: number;
+  last_gate_detail?: string;
+  samples?: SuspectCandidateSample[];
+  sub_rules?: {
+    alias: string;
+    include_words: string;
+    exclude_words: string;
+    year_strict: boolean;
+    have_eps: number;
+    total_eps: number;
+    last_poll_at: number;
+  };
   updated_at: number;
 }
 
@@ -507,6 +538,31 @@ export interface LibraryRectifyApplyResult {
   embyRefreshed: boolean;
   results: Array<{ id: string; ok: boolean; msg: string }>;
   msg: string;
+}
+
+export interface LibraryRectifyTaskState {
+  phase: 'idle' | 'scanning' | 'applying' | 'done' | 'error' | 'cancelled';
+  jobId: string;
+  mode: 'full' | 'multi';
+  startedAt: number;
+  updatedAt: number;
+  stageLabel: string;
+  currentPath: string;
+  scannedDirs: number;
+  scannedShows: number;
+  scannedVideos: number;
+  foundIssues: number;
+  appliedDone: number;
+  appliedTotal: number;
+  appliedSucceeded: number;
+  appliedFailed: number;
+  queueWaitHigh: number;
+  queueWaitNormal: number;
+  backoffSec: number;
+  recentEvents: Array<{ ts: number; text: string }>;
+  scanResult?: LibraryRectifyScanResult;
+  applyResult?: LibraryRectifyApplyResult;
+  errorMsg?: string;
 }
 
 export interface AppStatePayload {

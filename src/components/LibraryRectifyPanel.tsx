@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Check,
   CheckCircle2,
   ChevronRight,
+  Clock,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -15,18 +17,20 @@ import {
   ScanSearch,
   Search,
   ShieldCheck,
+  Square,
   Trash2,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import type {
   CloudDirItem,
-  LibraryRectifyApplyResult,
   LibraryRectifyItem,
   LibraryRectifyKind,
   LibraryRectifyScanResult,
   LibraryRectifyTargetRoot,
+  LibraryRectifyTaskState,
 } from '../types/cloudsub';
 
 interface LibraryRectifyPanelProps {
@@ -70,6 +74,14 @@ const KIND_META: Record<
   },
 };
 
+function formatElapsed(startedAtSec: number, nowMs: number): string {
+  if (!startedAtSec) return '00:00';
+  const diff = Math.max(0, Math.floor(nowMs / 1000) - startedAtSec);
+  const mins = Math.floor(diff / 60);
+  const secs = diff % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelProps) {
   const [scanMode, setScanMode] = useState<'full' | 'multi'>('full');
   const [selectedRoots, setSelectedRoots] = useState<LibraryRectifyTargetRoot[]>([]);
@@ -82,14 +94,111 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
   ]);
   const [pickerDirs, setPickerDirs] = useState<CloudDirItem[]>([]);
 
-  // Scan & apply state
-  const [scanning, setScanning] = useState(false);
-  const [applying, setApplying] = useState(false);
+  // Live async task + scan/apply state
+  const [taskState, setTaskState] = useState<LibraryRectifyTaskState | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [scanResult, setScanResult] = useState<LibraryRectifyScanResult | null>(null);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [kindFilter, setKindFilter] = useState<'all' | LibraryRectifyKind>('all');
   const [kwFilter, setKwFilter] = useState('');
   const [applyMap, setApplyMap] = useState<Record<string, { ok: boolean; msg: string }>>({});
+
+  const lastHandledScanIdRef = useRef<string>('');
+  const lastHandledApplyJobRef = useRef<string>('');
+  const prevPhaseRef = useRef<string>('idle');
+
+  const scanning = taskState?.phase === 'scanning';
+  const applying = taskState?.phase === 'applying';
+  const isBusy = scanning || applying || submitting;
+
+  const hydrateFromTask = useCallback(
+    (task: LibraryRectifyTaskState, notifyCompletion: boolean) => {
+      const prevPhase = prevPhaseRef.current;
+      prevPhaseRef.current = task.phase;
+      setTaskState(task);
+
+      if (task.scanResult && task.scanResult.scanId !== lastHandledScanIdRef.current) {
+        lastHandledScanIdRef.current = task.scanResult.scanId;
+        setScanResult(task.scanResult);
+        setApplyMap({});
+        setKindFilter('all');
+        setKwFilter('');
+        setCheckedIds(
+          new Set(task.scanResult.items.filter((x) => x.selectedByDefault).map((x) => x.id))
+        );
+        if (notifyCompletion && prevPhase === 'scanning') {
+          onToast(task.scanResult.msg, task.scanResult.ok ? 'info' : 'error');
+        }
+      }
+
+      if (task.applyResult && task.jobId !== lastHandledApplyJobRef.current && task.phase !== 'applying') {
+        lastHandledApplyJobRef.current = task.jobId;
+        const applyRes = task.applyResult;
+        setApplyMap((prev) => {
+          const next = { ...prev };
+          for (const r of applyRes.results || []) {
+            next[r.id] = { ok: r.ok, msg: r.msg };
+          }
+          return next;
+        });
+        setCheckedIds((prev) => {
+          const next = new Set(prev);
+          for (const r of applyRes.results || []) {
+            if (r.ok) next.delete(r.id);
+          }
+          return next;
+        });
+        if (notifyCompletion && prevPhase === 'applying') {
+          onToast(
+            applyRes.msg,
+            applyRes.failed > 0 && applyRes.succeeded === 0 ? 'error' : 'info'
+          );
+          if (onRefresh) void onRefresh();
+        }
+      } else if (notifyCompletion && task.phase === 'error' && prevPhase !== 'error' && task.errorMsg) {
+        onToast(task.errorMsg, 'error');
+      }
+    },
+    [onRefresh, onToast]
+  );
+
+  // Hydrate live task or last scan result on mount (survives tab switches)
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ ok: boolean; task: LibraryRectifyTaskState }>('/api/library/rectify/status')
+      .then((res) => {
+        if (active && res.task) {
+          hydrateFromTask(res.task, false);
+        }
+      })
+      .catch(() => {
+        // ignore initial status fetch error
+      });
+    return () => {
+      active = false;
+    };
+  }, [hydrateFromTask]);
+
+  // Poll live progress every 900ms while scanning or applying
+  useEffect(() => {
+    if (!scanning && !applying) return;
+    const pollTimer = setInterval(() => {
+      void apiRequest<{ ok: boolean; task: LibraryRectifyTaskState }>('/api/library/rectify/status')
+        .then((res) => {
+          if (res.task) hydrateFromTask(res.task, true);
+        })
+        .catch(() => {
+          // transient poll failure ignored
+        });
+    }, 900);
+    const tickTimer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => {
+      clearInterval(pollTimer);
+      clearInterval(tickTimer);
+    };
+  }, [scanning, applying, hydrateFromTask]);
 
   const currentBrowserPath = useMemo(() => {
     const segs = pickerStack.slice(1).map((x) => x.name);
@@ -135,23 +244,45 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
       onToast('请先添加至少一个需要扫描规整的 115 目录', 'error');
       return;
     }
-    setScanning(true);
+    setSubmitting(true);
+    setCancelling(false);
     try {
       const payload = scanMode === 'multi' ? { targetRoots: selectedRoots } : {};
-      const res = await apiRequest<LibraryRectifyScanResult>('/api/library/rectify/scan', {
+      const res = await apiRequest<{
+        ok: boolean;
+        started: boolean;
+        msg: string;
+        task: LibraryRectifyTaskState;
+      }>('/api/library/rectify/scan/start', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      setScanResult(res);
-      setApplyMap({});
-      setKindFilter('all');
-      setKwFilter('');
-      setCheckedIds(new Set(res.items.filter((x) => x.selectedByDefault).map((x) => x.id)));
+      setNowMs(Date.now());
+      if (res.task) {
+        prevPhaseRef.current = res.task.phase;
+        setTaskState(res.task);
+      }
       onToast(res.msg);
     } catch (err) {
       onToast((err as Error).message, 'error');
     } finally {
-      setScanning(false);
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancelScan = async () => {
+    setCancelling(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string; task: LibraryRectifyTaskState }>(
+        '/api/library/rectify/cancel',
+        { method: 'POST', body: '{}' }
+      );
+      if (res.task) setTaskState(res.task);
+      onToast(res.msg);
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -214,35 +345,30 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
 
   const runApply = async () => {
     if (!scanResult?.scanId || pendingCheckedIds.length === 0) return;
-    setApplying(true);
+    setSubmitting(true);
     try {
-      const res = await apiRequest<LibraryRectifyApplyResult>('/api/library/rectify/apply', {
+      const res = await apiRequest<{
+        ok: boolean;
+        started: boolean;
+        msg: string;
+        task: LibraryRectifyTaskState;
+      }>('/api/library/rectify/apply/start', {
         method: 'POST',
         body: JSON.stringify({
           scanId: scanResult.scanId,
           itemIds: pendingCheckedIds,
         }),
       });
-      setApplyMap((prev) => {
-        const next = { ...prev };
-        for (const r of res.results || []) {
-          next[r.id] = { ok: r.ok, msg: r.msg };
-        }
-        return next;
-      });
-      setCheckedIds((prev) => {
-        const next = new Set(prev);
-        for (const r of res.results || []) {
-          if (r.ok) next.delete(r.id);
-        }
-        return next;
-      });
-      onToast(res.msg, res.failed > 0 && res.succeeded === 0 ? 'error' : 'info');
-      if (onRefresh) await onRefresh();
+      setNowMs(Date.now());
+      if (res.task) {
+        prevPhaseRef.current = res.task.phase;
+        setTaskState(res.task);
+      }
+      onToast(res.msg);
     } catch (err) {
       onToast((err as Error).message, 'error');
     } finally {
-      setApplying(false);
+      setSubmitting(false);
     }
   };
 
@@ -252,11 +378,17 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
       <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
           <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              115 媒体库扫描矫正与人工核验
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              只读扫描 115 媒体库或任意手动多选目录，自动检出分类错位（如动画电影误入动漫区）、重复 (1) 目录、疑似混入错剧、同集多版本及刮削残留；人工逐条勾选确认后再执行规整。
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                115 媒体库扫描矫正与人工核验
+              </h2>
+              <span className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                <Zap className="h-3 w-3" />
+                高优先级通道
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              手动触发后自动插队优先于后台巡检，实时回传当前扫描目录与检出数量；扫描完全只读，人工逐条勾选确认后再执行规整。
             </p>
           </div>
 
@@ -264,8 +396,9 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
             <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
               <button
                 type="button"
+                disabled={isBusy}
                 onClick={() => setScanMode('full')}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
                   scanMode === 'full'
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -275,13 +408,14 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
               </button>
               <button
                 type="button"
+                disabled={isBusy}
                 onClick={() => {
                   setScanMode('multi');
                   if (selectedRoots.length === 0 && !pickerOpen) {
                     void openPicker();
                   }
                 }}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
                   scanMode === 'multi'
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -293,19 +427,135 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
 
             <button
               type="button"
-              disabled={scanning || applying}
+              disabled={isBusy}
               onClick={runScan}
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
             >
-              {scanning ? (
+              {scanning || submitting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <ScanSearch className="h-3.5 w-3.5" />
               )}
-              {scanning ? '正在只读扫描…' : scanMode === 'multi' ? '扫描已选路径' : '一键扫描全库'}
+              {scanning
+                ? '正在实时扫描…'
+                : submitting
+                  ? '正在提交…'
+                  : scanMode === 'multi'
+                    ? '扫描已选路径'
+                    : '一键扫描全库'}
             </button>
           </div>
         </div>
+
+        {/* Live Progress Panel (shown immediately upon starting scan/apply) */}
+        {taskState && (taskState.phase === 'scanning' || taskState.phase === 'applying') && (
+          <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/60 p-4 dark:border-sky-500/30 dark:bg-sky-950/25">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-sky-900 dark:text-sky-100">
+                <Activity className="h-4 w-4 animate-pulse text-sky-600 dark:text-sky-400" />
+                <span>{taskState.stageLabel}</span>
+                {taskState.backoffSec > 0 && (
+                  <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                    115 冷却中 · 剩余 {taskState.backoffSec}s
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 text-xs">
+                <span className="inline-flex items-center gap-1 font-mono tabular-nums text-sky-700 dark:text-sky-300">
+                  <Clock className="h-3.5 w-3.5" />
+                  {formatElapsed(taskState.startedAt, nowMs)}
+                </span>
+                {taskState.phase === 'scanning' && (
+                  <button
+                    type="button"
+                    disabled={cancelling}
+                    onClick={handleCancelScan}
+                    className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:bg-slate-900 dark:text-rose-300 dark:hover:bg-rose-500/10"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    {cancelling ? '正在停止…' : '停止并保留已检出'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-2 truncate font-mono text-[11px] text-slate-700 dark:text-slate-300">
+              当前位置：{taskState.currentPath || '/'}
+            </div>
+
+            {taskState.phase === 'scanning' ? (
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="rounded-lg bg-white/80 px-3 py-2 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">已扫目录</div>
+                  <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {taskState.scannedDirs}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white/80 px-3 py-2 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">识别作品</div>
+                  <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {taskState.scannedShows}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white/80 px-3 py-2 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">检查视频</div>
+                  <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {taskState.scannedVideos}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white/80 px-3 py-2 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">已检出问题</div>
+                  <div className="font-mono text-sm font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                    {taskState.foundIssues} 项
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
+                  <span>
+                    执行进度：{taskState.appliedDone} / {taskState.appliedTotal}（成功{' '}
+                    {taskState.appliedSucceeded}，失败 {taskState.appliedFailed}）
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {taskState.appliedTotal > 0
+                      ? `${Math.round((taskState.appliedDone / taskState.appliedTotal) * 100)}%`
+                      : '0%'}
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-300"
+                    style={{
+                      width: `${
+                        taskState.appliedTotal > 0
+                          ? Math.min(100, Math.round((taskState.appliedDone / taskState.appliedTotal) * 100))
+                          : 8
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {taskState.recentEvents.length > 0 && (
+              <div className="mt-3 space-y-1 border-t border-sky-200/70 pt-2.5 dark:border-sky-500/20">
+                {taskState.recentEvents.slice(0, 4).map((ev, i) => (
+                  <div
+                    key={`${ev.ts}-${i}`}
+                    className="truncate text-[11px] text-slate-600 dark:text-slate-300"
+                  >
+                    <span className="mr-2 font-mono text-slate-400">
+                      {new Date(ev.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
+                    </span>
+                    {ev.text}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Multi-path selector drawer */}
         {scanMode === 'multi' && (
@@ -423,7 +673,7 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                 <div className="max-h-60 overflow-y-auto divide-y divide-slate-200/80 dark:divide-slate-800/80">
                   {pickerLoading ? (
                     <div className="px-4 py-8 text-center text-xs text-slate-500">
-                      正在读取 115 目录树…
+                      正在高优先级读取 115 目录树…
                     </div>
                   ) : pickerDirs.length === 0 ? (
                     <div className="px-4 py-8 text-center text-xs text-slate-500">
@@ -597,7 +847,7 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                   </button>
                   <button
                     type="button"
-                    disabled={applying || pendingCheckedIds.length === 0}
+                    disabled={isBusy || pendingCheckedIds.length === 0}
                     onClick={runApply}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500 disabled:opacity-50 whitespace-nowrap"
                   >

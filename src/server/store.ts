@@ -16,6 +16,7 @@ import type {
   LibraryRectifyItem,
   LibraryRectifyScanResult,
   LibraryRectifyTargetRoot,
+  LibraryRectifyTaskState,
   LogEntry,
   LogLevel,
   MediaCategory,
@@ -25,6 +26,7 @@ import type {
   RankingItem,
   SafeConfig,
   Subscription,
+  SuspectCandidateSample,
   SuspectItem,
   WecomMsgStyle,
 } from '../types/cloudsub.ts';
@@ -39,13 +41,16 @@ import {
   detectTmdbCrossFormatConflictReal,
   fetchEmbyLibraryReal,
   fetchTmdbDetail,
+  get115QueueStats,
   get115RateLimitState,
   getAliRateLimitState,
   hasActive115Receive,
+  isValidCloudShareUrl,
   list115FilesReal,
   merge115DuplicateFoldersReal,
   receiveAndArchive115Real,
   refreshAliTokenReal,
+  runWith115Priority,
   scan115LibraryAuditReal,
   searchPanSouReal,
   searchTmdb,
@@ -53,13 +58,16 @@ import {
   setAliAlertHook,
   triggerEmbyRefreshReal,
   validateServiceUrl,
+  verifyShareLinkAliveReal,
   type LibraryRectifyExecPlan,
 } from './drivers.ts';
 import {
   classifyMediaCategory,
+  computeTitleSimilarityFast,
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
   inferSmartRegion,
+  isNoiseOrEpisodeRangeTitle,
   normalizeText,
   parseWordsReplaceText,
 } from './matcher.ts';
@@ -247,6 +255,29 @@ export class CloudSubStore {
       plans: Record<string, LibraryRectifyExecPlan>;
     }
   >();
+
+  private rectifyTask: LibraryRectifyTaskState = {
+    phase: 'idle',
+    jobId: '',
+    mode: 'full',
+    startedAt: 0,
+    updatedAt: 0,
+    stageLabel: '就绪',
+    currentPath: '',
+    scannedDirs: 0,
+    scannedShows: 0,
+    scannedVideos: 0,
+    foundIssues: 0,
+    appliedDone: 0,
+    appliedTotal: 0,
+    appliedSucceeded: 0,
+    appliedFailed: 0,
+    queueWaitHigh: 0,
+    queueWaitNormal: 0,
+    backoffSec: 0,
+    recentEvents: [],
+  };
+  private rectifyCancelRequested = false;
 
   constructor() {
     const t = nowSec();
@@ -1901,10 +1932,53 @@ export class CloudSubStore {
   async handleDiscoveredCompanionSeries(discovered: DiscoveredSeriesCandidate[]): Promise<number> {
     if (!discovered.length) return 0;
     let added = 0;
+    const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
 
     for (const cand of discovered) {
+      // Guard 1: Reject pure episode-range / quality / noise folder names (e.g. "1-80", "1-110")
+      if (isNoiseOrEpisodeRangeTitle(cand.rawFolderName) || isNoiseOrEpisodeRangeTitle(cand.cleanedTitle)) {
+        continue;
+      }
+
       const normClean = normalizeText(cand.cleanedTitle);
-      if (!normClean) continue;
+      if (!normClean || normClean.length < 2) continue;
+
+      // Guard 2: Must have a valid cloud share URL (never themoviedb.org or dead links) unless held in 115 staging
+      let linkStatus: 'ok' | 'dead' | 'unknown' = 'unknown';
+      let linkCheckMsg = '';
+      let linkCheckedAt: number | undefined;
+      if (!cand.fromStaging) {
+        if (!isValidCloudShareUrl(cand.shareUrl)) {
+          this.addLog(
+            'DEBUG',
+            '发现同系列拦截',
+            `忽略「${cand.rawFolderName}」：来源链接非有效网盘分享地址`
+          );
+          continue;
+        }
+        const chk = await verifyShareLinkAliveReal({
+          url: cand.shareUrl,
+          pw: cand.sharePw,
+          cloud: cand.cloud,
+          cookie115: this.secrets.cookie115,
+          pansouUrl: this.cfg.pansou_url,
+        });
+        linkStatus = chk.status;
+        linkCheckMsg = chk.msg;
+        linkCheckedAt = nowSec();
+        if (chk.status === 'dead') {
+          this.addLog(
+            'DEBUG',
+            '发现同系列验活',
+            `跳过已失效链接「${cand.rawFolderName}」：${chk.msg}`
+          );
+          continue;
+        }
+      } else {
+        linkStatus = 'ok';
+        linkCheckMsg = '已安全保留在 115 暂存目录';
+        linkCheckedAt = nowSec();
+      }
 
       // Skip if already subscribed or already waiting in pending queue
       const alreadySub = this.subs.some(
@@ -1927,6 +2001,7 @@ export class CloudSubStore {
       let resolvedPoster = '';
       let resolvedTmdbId: number | undefined;
       let resolvedMediaType = cand.mediaTypeGuess;
+      let tmdbMatched = false;
 
       if (this.secrets.tmdb_api_key.trim()) {
         const searchKind = cand.mediaTypeGuess === 'movie' ? 'movie' : 'multi';
@@ -1945,12 +2020,29 @@ export class CloudSubStore {
           });
         }
         if (sr.ok && sr.items.length > 0) {
-          const hit = sr.items[0];
-          resolvedTitle = hit.title;
-          resolvedYear = hit.year;
-          resolvedPoster = hit.poster;
-          resolvedTmdbId = hit.tmdb_id;
-          resolvedMediaType = hit.media_type;
+          // NEVER blindly take sr.items[0]: require similarity >= 0.58 so unrelated movies cannot hijack the entry
+          let bestHit: RankingItem | null = null;
+          let bestSim = 0;
+          for (const candidate of sr.items.slice(0, 8)) {
+            const sim = computeTitleSimilarityFast(
+              cand.cleanedTitle,
+              candidate.title,
+              candidate.original_title || '',
+              customRules
+            );
+            if (sim > bestSim) {
+              bestSim = sim;
+              bestHit = candidate;
+            }
+          }
+          if (bestHit && bestSim >= 0.58) {
+            resolvedTitle = bestHit.title;
+            resolvedYear = bestHit.year;
+            resolvedPoster = bestHit.poster;
+            resolvedTmdbId = bestHit.tmdb_id;
+            resolvedMediaType = bestHit.media_type;
+            tmdbMatched = true;
+          }
         }
       }
 
@@ -1966,14 +2058,21 @@ export class CloudSubStore {
         url: cand.shareUrl,
         pw: cand.sharePw,
         note: `【同系列发现】${cand.rawFolderName}（共 ${cand.fileCount} 个视频，来自《${cand.sourceSubTitle}》分享包）`,
-        score: 0.88,
+        score: tmdbMatched ? 0.88 : 0.72,
         reason: cand.relationReason,
         ai_verdict: cand.fromStaging
-          ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
-          : '来自阿里云盘同分享包，确认后可新增订阅并秒传入库',
+          ? tmdbMatched
+            ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
+            : '已保留在 115 暂存目录（TMDB 未高置信匹配，请人工核对原目录名后决定）'
+          : tmdbMatched
+            ? '来自同分享包且链接验活通过，确认后可新增订阅并归档入库'
+            : '链接验活通过，但 TMDB 未高置信匹配，请核对原目录名后再决定',
         state: 'wait',
         from_staging: cand.fromStaging,
         source_sub_title: cand.sourceSubTitle,
+        link_status: linkStatus,
+        link_check_msg: linkCheckMsg,
+        link_checked_at: linkCheckedAt,
         created_at: nowSec(),
       };
       this.pending.unshift(item);
@@ -2168,7 +2267,7 @@ export class CloudSubStore {
         quality: qualityLabel,
         have_eps: Math.min(totalEps, deltaEps),
         total_eps: totalEps,
-        special_eps: evalRes.is_special ? 1 : 0,
+        special_eps: mediaType === 'tv' && evalRes.is_special ? 1 : 0,
         file_count: deltaEps,
         size_gb: mediaType === 'movie' ? 28.4 : Math.round(4.6 * deltaEps * 10) / 10,
         emby_item_id: `emby_${88200 + this.library.length}`,
@@ -2179,7 +2278,7 @@ export class CloudSubStore {
     // Append Ingest Record
     const epLabel =
       params.archivedEpisodeLabel ||
-      (mediaType === 'movie' && !evalRes.is_special
+      (mediaType === 'movie'
         ? '正片'
         : `S${String(evalRes.season).padStart(2, '0')}E${(evalRes.episode || String(sub?.have_eps || 1)).padStart(2, '0')}`);
 
@@ -2769,6 +2868,8 @@ export class CloudSubStore {
     let lastRuleSkipNote = '';
     let lastRuleSkipReason = '';
     let lastMissNote = '';
+    const ruleSkipSamples: SuspectCandidateSample[] = [];
+    const missSamples: SuspectCandidateSample[] = [];
 
     for (const cand of mergedItems) {
       if (cand.valid === 'dead' || seenUrls.has(cand.url)) continue;
@@ -2850,12 +2951,30 @@ export class CloudSubStore {
       } else if (evalRes.verdict === 'rejected') {
         const failedGate = evalRes.gates.find((g) => !g.passed);
         const failDetail = failedGate ? `${failedGate.name}：${failedGate.detail}` : '';
-        if (/必含词|排除词|年份/.test(failDetail)) {
+        const sample: SuspectCandidateSample = {
+          cloud: cand.cloud,
+          url: cand.url,
+          pw: cand.pw,
+          note: cand.note,
+          datetime: cand.datetime,
+          valid: cand.valid,
+          score: evalRes.score,
+          failed_gate: failedGate?.name || '规则未命中',
+          failed_detail: failedGate?.detail || failDetail,
+          gates: evalRes.gates,
+        };
+        if (/必含词|排除词|年份|跨类型/.test(failDetail)) {
           skippedByRuleCount += 1;
           lastRuleSkipNote = cand.note;
           lastRuleSkipReason = failDetail;
-        } else if (!lastMissNote) {
-          lastMissNote = cand.note;
+          if (ruleSkipSamples.length < 8 && !ruleSkipSamples.some((x) => x.url === sample.url)) {
+            ruleSkipSamples.push(sample);
+          }
+        } else {
+          if (!lastMissNote) lastMissNote = cand.note;
+          if (missSamples.length < 8 && !missSamples.some((x) => x.url === sample.url)) {
+            missSamples.push(sample);
+          }
         }
       }
     }
@@ -2901,34 +3020,66 @@ export class CloudSubStore {
       }
     }
 
+    let droppedDeadPending = 0;
     for (const item of pendingCandidates) {
       if (queuedPending >= 2) break;
-      if (!this.pending.some((p) => p.url === item.cand.url)) {
-        this.pending.unshift({
-          id: ++this.nextPendingId,
-          sub_id: sub.id,
-          tmdb_id: sub.tmdb_id,
-          media_type: sub.media_type,
-          title: displayTitle,
-          year: sub.year,
-          poster: sub.poster,
-          cloud: item.cand.cloud,
+      if (this.pending.some((p) => p.url === item.cand.url)) continue;
+      if (!isValidCloudShareUrl(item.cand.url)) {
+        droppedDeadPending += 1;
+        continue;
+      }
+
+      // Live verify share link before enqueueing into 待确认 so dead links never pollute the queue
+      let linkStatus: 'ok' | 'dead' | 'unknown' = item.cand.valid || 'unknown';
+      let linkCheckMsg = item.cand.vmsg || '';
+      let linkCheckedAt: number | undefined;
+      if (linkStatus !== 'ok') {
+        const chk = await verifyShareLinkAliveReal({
           url: item.cand.url,
           pw: item.cand.pw,
-          note: item.cand.note,
-          score: item.evalRes.score,
-          reason: item.isUpgrade
-            ? `高画质洗版候选（规格分 ${item.evalRes.quality_rank}）· 待人工核验`
-            : `分数擦边（规格分 ${item.evalRes.quality_rank}）· 待人工核验`,
-          ai_verdict: '待核验',
-          state: 'wait',
-          created_at: nowSec(),
+          cloud: item.cand.cloud,
+          cookie115: this.secrets.cookie115,
+          pansouUrl: this.cfg.pansou_url,
         });
-        queuedPending += 1;
+        linkStatus = chk.status;
+        linkCheckMsg = chk.msg;
+        linkCheckedAt = nowSec();
+        if (chk.status === 'dead') {
+          droppedDeadPending += 1;
+          seenUrls.add(item.cand.url);
+          continue;
+        }
+      } else {
+        linkCheckedAt = nowSec();
       }
+
+      this.pending.unshift({
+        id: ++this.nextPendingId,
+        sub_id: sub.id,
+        tmdb_id: sub.tmdb_id,
+        media_type: sub.media_type,
+        title: displayTitle,
+        year: sub.year,
+        poster: sub.poster,
+        cloud: item.cand.cloud,
+        url: item.cand.url,
+        pw: item.cand.pw,
+        note: item.cand.note,
+        score: item.evalRes.score,
+        reason: item.isUpgrade
+          ? `高画质洗版候选（规格分 ${item.evalRes.quality_rank}）· 待人工核验`
+          : `分数擦边（规格分 ${item.evalRes.quality_rank}）· 待人工核验`,
+        ai_verdict: '待核验',
+        state: 'wait',
+        link_status: linkStatus,
+        link_check_msg: linkCheckMsg || (linkStatus === 'ok' ? '入队验活有效' : '待验活'),
+        link_checked_at: linkCheckedAt,
+        created_at: nowSec(),
+      });
+      queuedPending += 1;
     }
 
-    // Dynamic skipwatch / suspects tracking
+    // Dynamic skipwatch / suspects tracking (with full original URLs & gate samples)
     if (transferred > 0) {
       sub.skip_rounds = 0;
       sub.miss_rounds = 0;
@@ -2942,7 +3093,8 @@ export class CloudSubStore {
             'skip',
             sub.skip_rounds,
             `连续 ${sub.skip_rounds} 轮因筛选规则跳过候选（${lastRuleSkipReason || '必含词/排除词偏严'}）`,
-            lastRuleSkipNote || displayTitle
+            lastRuleSkipNote || displayTitle,
+            ruleSkipSamples
           );
         }
       } else if (
@@ -2958,7 +3110,8 @@ export class CloudSubStore {
             'miss',
             sub.miss_rounds,
             `连续 ${sub.miss_rounds} 轮 PanSou 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
-            lastMissNote || mergedItems[0]?.note || displayTitle
+            lastMissNote || mergedItems[0]?.note || displayTitle,
+            missSamples
           );
         }
       }
@@ -2968,6 +3121,7 @@ export class CloudSubStore {
     if (aliasUsed) extraNotes.push(`别名兜底「${aliasUsed}」`);
     if (upgradedCount > 0) extraNotes.push(`含洗版 ${upgradedCount} 条`);
     if (skippedByLib > 0) extraNotes.push(`Emby 去重跳过 ${skippedByLib} 条`);
+    if (droppedDeadPending > 0) extraNotes.push(`验活拦截死链 ${droppedDeadPending} 条`);
     const suffix = extraNotes.length > 0 ? `（${extraNotes.join('，')}）` : '';
     const msg = `《${displayTitle}》PanSou 检出 ${mergedItems.length} 条，按画质/115 优选后自动归档 ${transferred} 条，待确认 ${queuedPending} 条${suffix}`;
     this.addLog('INFO', '单条轮询', msg);
@@ -2980,15 +3134,27 @@ export class CloudSubStore {
     kind: 'skip' | 'miss',
     rounds: number,
     reason: string,
-    lastNote: string
+    lastNote: string,
+    samples?: SuspectCandidateSample[]
   ): void {
     const existing = this.suspects.find((s) => s.sub_id === sub.id);
     const now = nowSec();
+    const topSample = samples && samples.length > 0 ? samples[0] : undefined;
     if (existing) {
       existing.kind = kind;
       existing.rounds = rounds;
       existing.reason = reason;
       existing.last_note = lastNote;
+      if (topSample) {
+        existing.last_url = topSample.url;
+        existing.last_pw = topSample.pw;
+        existing.last_cloud = topSample.cloud;
+        existing.last_score = topSample.score;
+        existing.last_gate_detail = topSample.failed_detail || topSample.failed_gate;
+      }
+      if (samples && samples.length > 0) {
+        existing.samples = samples.slice(0, 8);
+      }
       existing.updated_at = now;
       return;
     }
@@ -3004,7 +3170,228 @@ export class CloudSubStore {
       rounds,
       reason,
       last_note: lastNote,
+      last_url: topSample?.url,
+      last_pw: topSample?.pw,
+      last_cloud: topSample?.cloud,
+      last_score: topSample?.score,
+      last_gate_detail: topSample?.failed_detail || topSample?.failed_gate,
+      samples: samples && samples.length > 0 ? samples.slice(0, 8) : undefined,
       updated_at: now,
+    });
+  }
+
+  /**
+   * Returns waiting pending items with automatic dead-link hint detection on legacy bad URLs
+   * (e.g., non-share URLs like themoviedb.org or items whose reason already says 链接已失效).
+   */
+  getPendingWaitItems(): PendingItem[] {
+    return this.pending
+      .filter((p) => p.state === 'wait')
+      .map((p) => {
+        if (!p.link_status) {
+          if (p.from_staging) {
+            return { ...p, link_status: 'ok' as const, link_check_msg: '已保留在 115 暂存目录' };
+          }
+          if (!isValidCloudShareUrl(p.url) || /链接已失效|分享已取消|已过期/.test(p.reason || '')) {
+            return {
+              ...p,
+              link_status: 'dead' as const,
+              link_check_msg: !isValidCloudShareUrl(p.url)
+                ? '非有效 115/阿里云盘分享链接'
+                : '原记录标记链接已失效',
+            };
+          }
+        }
+        return p;
+      });
+  }
+
+  /**
+   * Runs high-priority live link verification on waiting pending items (single or batch),
+   * optionally pruning confirmed dead links automatically.
+   */
+  async checkPendingLinksReal(opts?: {
+    id?: number;
+    force?: boolean;
+    autoPruneDead?: boolean;
+  }): Promise<{
+    ok: boolean;
+    checked: number;
+    alive: number;
+    dead: number;
+    unknown: number;
+    pruned: number;
+    items: PendingItem[];
+    msg: string;
+  }> {
+    return runWith115Priority('high', async () => {
+      const targets = this.pending.filter((p) => {
+        if (p.state !== 'wait') return false;
+        if (opts?.id && p.id !== opts.id) return false;
+        return true;
+      });
+
+      let checked = 0;
+      let alive = 0;
+      let dead = 0;
+      let unknown = 0;
+      let pruned = 0;
+      const now = nowSec();
+
+      for (const item of targets) {
+        // Reuse recent check (< 5 min) unless force=true
+        if (
+          !opts?.force &&
+          item.link_checked_at &&
+          now - item.link_checked_at < 300 &&
+          item.link_status &&
+          item.link_status !== 'unknown'
+        ) {
+          if (item.link_status === 'ok') alive += 1;
+          else if (item.link_status === 'dead') dead += 1;
+          continue;
+        }
+
+        if (item.from_staging) {
+          item.link_status = 'ok';
+          item.link_check_msg = '已保留在 115 暂存目录';
+          item.link_checked_at = now;
+          checked += 1;
+          alive += 1;
+          continue;
+        }
+
+        const chk = await verifyShareLinkAliveReal({
+          url: item.url,
+          pw: item.pw,
+          cloud: item.cloud,
+          cookie115: this.secrets.cookie115,
+          pansouUrl: this.cfg.pansou_url,
+        });
+        item.link_status = chk.status;
+        item.link_check_msg = chk.msg;
+        item.link_checked_at = nowSec();
+        checked += 1;
+        if (chk.status === 'ok') alive += 1;
+        else if (chk.status === 'dead') dead += 1;
+        else unknown += 1;
+      }
+
+      if (opts?.autoPruneDead) {
+        for (const item of targets) {
+          if (item.state === 'wait' && item.link_status === 'dead') {
+            item.state = 'ignored';
+            pruned += 1;
+          }
+        }
+      }
+
+      const msg =
+        pruned > 0
+          ? `验活完成：共检测 ${checked} 条，有效 ${alive} 条，已自动清理失效死链 ${pruned} 条`
+          : `验活完成：共检测 ${checked} 条，有效 ${alive} 条，已失效 ${dead} 条，未知 ${unknown} 条`;
+      this.addLog('INFO', '待确认验活', msg);
+      this.persist();
+      return {
+        ok: true,
+        checked,
+        alive,
+        dead,
+        unknown,
+        pruned,
+        items: this.getPendingWaitItems(),
+        msg,
+      };
+    });
+  }
+
+  pruneDeadPendingReal(): { ok: boolean; pruned: number; items: PendingItem[]; msg: string } {
+    let pruned = 0;
+    for (const p of this.pending) {
+      if (p.state !== 'wait') continue;
+      const isBadUrl = !p.from_staging && !isValidCloudShareUrl(p.url);
+      const isDead =
+        p.link_status === 'dead' || isBadUrl || /链接已失效|分享已取消|已过期/.test(p.reason || '');
+      if (isDead) {
+        p.state = 'ignored';
+        pruned += 1;
+      }
+    }
+    const msg = pruned > 0 ? `已清理 ${pruned} 条失效死链/无效来源` : '当前队列没有已确认的死链';
+    if (pruned > 0) {
+      this.addLog('INFO', '待确认清理死链', msg);
+      this.persist();
+    }
+    return { ok: true, pruned, items: this.getPendingWaitItems(), msg };
+  }
+
+  /**
+   * Returns enriched SuspectItems with current subscription rule snapshots and
+   * fallback candidate samples recovered from recent FoundRecords for pre-existing suspects.
+   */
+  getEnrichedSuspects(): SuspectItem[] {
+    return this.suspects.map((sp) => {
+      const sub = this.subs.find((s) => s.id === sp.sub_id);
+      const sub_rules = sub
+        ? {
+            alias: sub.alias || '',
+            include_words: sub.include_words || '',
+            exclude_words: sub.exclude_words || '',
+            year_strict: Boolean(sub.year_strict),
+            have_eps: sub.have_eps,
+            total_eps: sub.total_eps,
+            last_poll_at: sub.last_poll_at,
+          }
+        : undefined;
+
+      let samples = sp.samples && sp.samples.length > 0 ? sp.samples : [];
+      if (samples.length === 0) {
+        const relatedFound = this.found
+          .filter((f) => f.sub_id === sp.sub_id && !f.transferred)
+          .slice(0, 6);
+        const relatedPending = this.pending
+          .filter((p) => p.sub_id === sp.sub_id)
+          .slice(0, 4);
+        const combined: SuspectCandidateSample[] = [];
+        for (const f of relatedFound) {
+          combined.push({
+            cloud: f.cloud,
+            url: f.url,
+            pw: f.pw,
+            note: f.note,
+            score: f.score,
+            failed_gate: f.matched ? '转存未完成' : '规则跳过',
+            failed_detail: f.msg,
+          });
+        }
+        for (const p of relatedPending) {
+          if (!combined.some((x) => x.url === p.url)) {
+            combined.push({
+              cloud: p.cloud,
+              url: p.url,
+              pw: p.pw,
+              note: p.note,
+              valid: p.link_status,
+              score: p.score,
+              failed_gate: '待确认擦边',
+              failed_detail: p.reason,
+            });
+          }
+        }
+        samples = combined;
+      }
+
+      const first = samples[0];
+      return {
+        ...sp,
+        last_url: sp.last_url || first?.url,
+        last_pw: sp.last_pw || first?.pw,
+        last_cloud: sp.last_cloud || first?.cloud,
+        last_score: sp.last_score ?? first?.score,
+        last_gate_detail: sp.last_gate_detail || first?.failed_detail,
+        samples,
+        sub_rules,
+      };
     });
   }
 
@@ -3522,20 +3909,42 @@ export class CloudSubStore {
     }
 
     const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
-    const res = await scan115LibraryAuditReal({
-      cookie: this.secrets.cookie115,
-      libraryRootCid: this.cfg.library_root_cid || '0',
-      libraryRootPath: this.cfg.library_root_path || '/媒体库',
-      stagingCid: this.cfg.cdir_cid || '',
-      stagingPath: this.cfg.cdir_path || '/中转待整理',
-      targetRoots,
-      subs: this.subs,
-      categoryDirs: this.cfg.category_dirs,
-      tmdbBase: this.cfg.tmdb_base,
-      tmdbApiKey: this.secrets.tmdb_api_key,
-      customReplaceRules: parsedRules.rows,
-      protectedStagingFolders,
-    });
+    const res = await runWith115Priority('high', () =>
+      scan115LibraryAuditReal({
+        cookie: this.secrets.cookie115,
+        libraryRootCid: this.cfg.library_root_cid || '0',
+        libraryRootPath: this.cfg.library_root_path || '/媒体库',
+        stagingCid: this.cfg.cdir_cid || '',
+        stagingPath: this.cfg.cdir_path || '/中转待整理',
+        targetRoots,
+        subs: this.subs,
+        categoryDirs: this.cfg.category_dirs,
+        tmdbBase: this.cfg.tmdb_base,
+        tmdbApiKey: this.secrets.tmdb_api_key,
+        customReplaceRules: parsedRules.rows,
+        protectedStagingFolders,
+        shouldCancel: () => this.rectifyCancelRequested,
+        onProgress: (p) => {
+          const q = get115QueueStats();
+          this.rectifyTask.updatedAt = nowSec();
+          this.rectifyTask.stageLabel = p.stage;
+          this.rectifyTask.currentPath = p.currentPath;
+          this.rectifyTask.scannedDirs = p.scannedDirs;
+          this.rectifyTask.scannedShows = p.scannedShows;
+          this.rectifyTask.scannedVideos = p.scannedVideos;
+          this.rectifyTask.foundIssues = p.foundIssues;
+          this.rectifyTask.queueWaitHigh = q.highQueued;
+          this.rectifyTask.queueWaitNormal = q.normalQueued;
+          this.rectifyTask.backoffSec = q.backoffRemainingSec;
+          if (p.event) {
+            this.rectifyTask.recentEvents = [
+              { ts: nowSec(), text: p.event },
+              ...this.rectifyTask.recentEvents,
+            ].slice(0, 8);
+          }
+        },
+      })
+    );
 
     const scanId = `scan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     if (res.ok) {
@@ -3565,6 +3974,211 @@ export class CloudSubStore {
       rateLimited: res.rateLimited,
       items: res.items,
       msg: res.msg,
+    };
+  }
+
+  getLibraryRectifyTaskState(): LibraryRectifyTaskState {
+    const q = get115QueueStats();
+    return {
+      ...this.rectifyTask,
+      queueWaitHigh: q.highQueued,
+      queueWaitNormal: q.normalQueued,
+      backoffSec: q.backoffRemainingSec,
+    };
+  }
+
+  cancelLibraryRectifyTask(): { ok: boolean; msg: string; task: LibraryRectifyTaskState } {
+    if (this.rectifyTask.phase !== 'scanning') {
+      return { ok: false, msg: '当前没有正在进行的扫描任务', task: this.getLibraryRectifyTaskState() };
+    }
+    this.rectifyCancelRequested = true;
+    this.rectifyTask.stageLabel = '正在安全停止扫描并保留已检出结果…';
+    this.rectifyTask.updatedAt = nowSec();
+    this.rectifyTask.recentEvents = [
+      { ts: nowSec(), text: '用户请求停止扫描，等待当前目录读取完成后收敛' },
+      ...this.rectifyTask.recentEvents,
+    ].slice(0, 8);
+    return { ok: true, msg: '已发送停止信号，正在保留已检出的条目…', task: this.getLibraryRectifyTaskState() };
+  }
+
+  startLibraryRectifyScan(targetRoots?: LibraryRectifyTargetRoot[]): {
+    ok: boolean;
+    started: boolean;
+    msg: string;
+    task: LibraryRectifyTaskState;
+  } {
+    if (this.rectifyTask.phase === 'scanning' || this.rectifyTask.phase === 'applying') {
+      return {
+        ok: true,
+        started: false,
+        msg: '已有高优先级扫描/矫正任务正在执行，已为你同步实时进度',
+        task: this.getLibraryRectifyTaskState(),
+      };
+    }
+    const now = nowSec();
+    const jobId = `rjob_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const mode: 'full' | 'multi' = targetRoots && targetRoots.length > 0 ? 'multi' : 'full';
+    const q = get115QueueStats();
+    this.rectifyCancelRequested = false;
+    this.rectifyTask = {
+      phase: 'scanning',
+      jobId,
+      mode,
+      startedAt: now,
+      updatedAt: now,
+      stageLabel: q.backoffRemainingSec > 0
+        ? `115 风控冷却中（剩余 ${q.backoffRemainingSec}s）`
+        : '高优先级插队就绪 · 正在连接 115',
+      currentPath: targetRoots?.[0]?.path || this.cfg.library_root_path || '/媒体库',
+      scannedDirs: 0,
+      scannedShows: 0,
+      scannedVideos: 0,
+      foundIssues: 0,
+      appliedDone: 0,
+      appliedTotal: 0,
+      appliedSucceeded: 0,
+      appliedFailed: 0,
+      queueWaitHigh: q.highQueued,
+      queueWaitNormal: q.normalQueued,
+      backoffSec: q.backoffRemainingSec,
+      recentEvents: [
+        {
+          ts: now,
+          text:
+            mode === 'multi'
+              ? `已受理高优先级多路径扫描（${targetRoots!.length} 个路径），优先于后台轮询执行`
+              : '已受理高优先级全库只读扫描，优先于后台轮询执行',
+        },
+      ],
+      scanResult: undefined,
+      applyResult: undefined,
+      errorMsg: undefined,
+    };
+
+    void this.scanLibraryRectify115(targetRoots)
+      .then((scanResult) => {
+        const doneAt = nowSec();
+        this.rectifyTask.updatedAt = doneAt;
+        this.rectifyTask.scanResult = scanResult;
+        this.rectifyTask.scannedDirs = scanResult.scannedDirs;
+        this.rectifyTask.scannedShows = scanResult.scannedShows;
+        this.rectifyTask.scannedVideos = scanResult.scannedVideos;
+        this.rectifyTask.foundIssues = scanResult.items.length;
+        this.rectifyTask.phase = this.rectifyCancelRequested
+          ? 'cancelled'
+          : scanResult.ok
+            ? 'done'
+            : 'error';
+        this.rectifyTask.stageLabel = scanResult.ok ? '扫描完成' : '扫描失败';
+        this.rectifyTask.errorMsg = scanResult.ok ? undefined : scanResult.msg;
+        this.rectifyTask.recentEvents = [
+          { ts: doneAt, text: scanResult.msg },
+          ...this.rectifyTask.recentEvents,
+        ].slice(0, 8);
+      })
+      .catch((err) => {
+        const doneAt = nowSec();
+        this.rectifyTask.phase = 'error';
+        this.rectifyTask.updatedAt = doneAt;
+        this.rectifyTask.stageLabel = '扫描异常';
+        this.rectifyTask.errorMsg = (err as Error).message || '未知扫描错误';
+      });
+
+    return {
+      ok: true,
+      started: true,
+      msg: '已受理高优先级扫描任务，正在实时读取 115 目录…',
+      task: this.getLibraryRectifyTaskState(),
+    };
+  }
+
+  startLibraryRectifyApply(
+    scanId: string,
+    itemIds: string[]
+  ): {
+    ok: boolean;
+    started: boolean;
+    msg: string;
+    task: LibraryRectifyTaskState;
+  } {
+    if (this.rectifyTask.phase === 'scanning' || this.rectifyTask.phase === 'applying') {
+      return {
+        ok: false,
+        started: false,
+        msg: '已有扫描或矫正任务正在执行，请等待当前任务完成',
+        task: this.getLibraryRectifyTaskState(),
+      };
+    }
+    const cached = this.rectifyScanCache.get(scanId);
+    if (!cached) {
+      return {
+        ok: false,
+        started: false,
+        msg: '本次扫描缓存已过期，请重新扫描',
+        task: this.getLibraryRectifyTaskState(),
+      };
+    }
+    const uniqIds = [...new Set((itemIds || []).map((x) => String(x || '').trim()).filter(Boolean))];
+    if (uniqIds.length === 0) {
+      return {
+        ok: false,
+        started: false,
+        msg: '未勾选任何可执行的矫正条目',
+        task: this.getLibraryRectifyTaskState(),
+      };
+    }
+
+    const now = nowSec();
+    this.rectifyTask = {
+      ...this.rectifyTask,
+      phase: 'applying',
+      jobId: `ra_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      startedAt: now,
+      updatedAt: now,
+      stageLabel: `高优先级执行矫正 (0/${uniqIds.length})`,
+      currentPath: `准备执行 ${uniqIds.length} 项矫正`,
+      appliedDone: 0,
+      appliedTotal: uniqIds.length,
+      appliedSucceeded: 0,
+      appliedFailed: 0,
+      applyResult: undefined,
+      errorMsg: undefined,
+      recentEvents: [
+        { ts: now, text: `已受理高优先级矫正执行（共 ${uniqIds.length} 项）` },
+        ...this.rectifyTask.recentEvents,
+      ].slice(0, 8),
+    };
+
+    void this.applyLibraryRectify115(scanId, uniqIds)
+      .then((applyResult) => {
+        const doneAt = nowSec();
+        this.rectifyTask.updatedAt = doneAt;
+        this.rectifyTask.applyResult = applyResult;
+        this.rectifyTask.appliedDone = applyResult.totalSelected;
+        this.rectifyTask.appliedTotal = applyResult.totalSelected;
+        this.rectifyTask.appliedSucceeded = applyResult.succeeded;
+        this.rectifyTask.appliedFailed = applyResult.failed;
+        this.rectifyTask.phase = applyResult.ok || applyResult.succeeded > 0 ? 'done' : 'error';
+        this.rectifyTask.stageLabel = '矫正执行完成';
+        this.rectifyTask.errorMsg = applyResult.ok ? undefined : applyResult.msg;
+        this.rectifyTask.recentEvents = [
+          { ts: doneAt, text: applyResult.msg },
+          ...this.rectifyTask.recentEvents,
+        ].slice(0, 8);
+      })
+      .catch((err) => {
+        const doneAt = nowSec();
+        this.rectifyTask.phase = 'error';
+        this.rectifyTask.updatedAt = doneAt;
+        this.rectifyTask.stageLabel = '矫正异常';
+        this.rectifyTask.errorMsg = (err as Error).message || '执行矫正时出错';
+      });
+
+    return {
+      ok: true,
+      started: true,
+      msg: `已受理高优先级矫正任务（${uniqIds.length} 项），正在实时执行…`,
+      task: this.getLibraryRectifyTaskState(),
     };
   }
 
@@ -3609,11 +4223,32 @@ export class CloudSubStore {
       };
     }
 
-    const execRes = await apply115LibraryRectifyReal({
-      cookie: this.secrets.cookie115,
-      libraryRootCid: this.cfg.library_root_cid || '0',
-      selectedItems,
-    });
+    const execRes = await runWith115Priority('high', () =>
+      apply115LibraryRectifyReal({
+        cookie: this.secrets.cookie115,
+        libraryRootCid: this.cfg.library_root_cid || '0',
+        selectedItems,
+        onProgress: (p) => {
+          const q = get115QueueStats();
+          this.rectifyTask.updatedAt = nowSec();
+          this.rectifyTask.stageLabel = p.stage;
+          this.rectifyTask.currentPath = p.currentPath;
+          this.rectifyTask.appliedDone = p.done;
+          this.rectifyTask.appliedTotal = p.total;
+          this.rectifyTask.appliedSucceeded = p.succeeded;
+          this.rectifyTask.appliedFailed = p.failed;
+          this.rectifyTask.queueWaitHigh = q.highQueued;
+          this.rectifyTask.queueWaitNormal = q.normalQueued;
+          this.rectifyTask.backoffSec = q.backoffRemainingSec;
+          if (p.event) {
+            this.rectifyTask.recentEvents = [
+              { ts: nowSec(), text: p.event },
+              ...this.rectifyTask.recentEvents,
+            ].slice(0, 8);
+          }
+        },
+      })
+    );
 
     // Remove succeeded items from cache so they cannot be double-executed
     const doneIds = new Set(execRes.results.filter((r) => r.ok).map((r) => r.id));
@@ -3625,10 +4260,14 @@ export class CloudSubStore {
     let embyRefreshed = false;
     if (execRes.succeeded > 0) {
       if (this.cfg.strm_enable && this.secrets.cookie115.trim()) {
+        this.rectifyTask.stageLabel = '正在同步更新本地 STRM…';
+        this.rectifyTask.updatedAt = nowSec();
         const strmRes = await this.syncStrmLibraryReal();
         strmSynced = Boolean(strmRes.ok);
       }
       if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
+        this.rectifyTask.stageLabel = '正在通知 Emby 刷新媒体库…';
+        this.rectifyTask.updatedAt = nowSec();
         const embyRes = await triggerEmbyRefreshReal({
           embyUrl: this.cfg.emby_url,
           apiKey: this.secrets.emby_api_key,
