@@ -36,6 +36,9 @@ export interface EmbyProxyContext {
   strmRoot: string;
   strmCacheMin: number;
   strmRedirectMode: '302' | 'proxy';
+  instantEnable?: boolean;
+  instantSearchPrefix?: string;
+  onInstantSearch?: (query: string) => void;
   onLog?: (level: 'INFO' | 'WARN' | 'ERROR', stage: string, msg: string) => void;
   handleStrmPlay?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
   handleStrmHls?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
@@ -63,6 +66,7 @@ interface MediaSourceCacheEntry {
 const EMBY_VIDEO_STREAM_RE = /^\/(?:emby\/)?videos\/([^/?]+)\/(stream|original)(?:\.[^/?]+)?$/i;
 const EMBY_ITEM_DOWNLOAD_RE = /^\/(?:emby\/)?items\/([^/?]+)\/download$/i;
 const EMBY_PLAYBACK_INFO_RE = /^\/(?:emby\/)?items\/([^/?]+)\/playbackinfo$/i;
+const EMBY_SEARCH_ROUTE_RE = /^\/(?:emby\/)?(?:search\/hints|users\/[^/?]+\/items|items)$/i;
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -129,6 +133,7 @@ export class Emby302ProxyManager {
   private lastError = '';
   private getContext: (() => EmbyProxyContext) | null = null;
   private mediaSourceCache = new Map<string, MediaSourceCacheEntry>();
+  private instantSearchDedup = new Map<string, number>();
   private stats = {
     redirects302: 0,
     proxied: 0,
@@ -558,6 +563,52 @@ export class Emby302ProxyManager {
       const itemId = decodeURIComponent(pbMatch[1] || '');
       await this.proxyPlaybackInfoAndInspect(req, res, targetUrl, itemId, ctx);
       return;
+    }
+
+    // 5.5 Emby Search Instant-Ingest Hook (e.g. searching "@流浪地球" in Emby)
+    //     Requires an Emby auth token on the request (never triggered by unauthenticated scans),
+    //     deduplicates parallel Emby search widgets for 120s, triggers CloudSub instant ingest,
+    //     and strips the prefix before forwarding to Emby so existing/ingested matches also display!
+    if (
+      req.method === 'GET' &&
+      ctx.instantEnable &&
+      ctx.onInstantSearch &&
+      EMBY_SEARCH_ROUTE_RE.test(pathname)
+    ) {
+      const prefix = (ctx.instantSearchPrefix || '@').trim();
+      const searchParamKey = urlObj.searchParams.has('SearchTerm')
+        ? 'SearchTerm'
+        : urlObj.searchParams.has('searchTerm')
+          ? 'searchTerm'
+          : '';
+      if (prefix && searchParamKey) {
+        const rawTerm = (urlObj.searchParams.get(searchParamKey) || '').trim();
+        if (rawTerm.startsWith(prefix)) {
+          const cleanQuery = rawTerm.slice(prefix.length).trim();
+          const hasClientAuth = Boolean(extractEmbyAuthToken(req, urlObj, ''));
+          if (hasClientAuth && cleanQuery.length >= 2 && cleanQuery.length <= 80) {
+            const normKey = cleanQuery.toLowerCase().replace(/\s+/g, ' ');
+            const nowMs = Date.now();
+            const lastAt = this.instantSearchDedup.get(normKey) || 0;
+            if (nowMs - lastAt > 120_000) {
+              this.instantSearchDedup.set(normKey, nowMs);
+              if (this.instantSearchDedup.size > 300) {
+                for (const [k, ts] of this.instantSearchDedup.entries()) {
+                  if (nowMs - ts > 180_000) this.instantSearchDedup.delete(k);
+                }
+              }
+              try {
+                ctx.onInstantSearch(cleanQuery);
+              } catch {
+                // Non-fatal
+              }
+            }
+            // Strip prefix when forwarding to Emby so Emby displays matching items normally
+            urlObj.searchParams.set(searchParamKey, cleanQuery);
+            req.url = `${urlObj.pathname}${urlObj.search}`;
+          }
+        }
+      }
     }
 
     // 6. Transparent HTTP reverse proxy for all Emby Web UI, API, images, subtitles, etc.

@@ -5,6 +5,7 @@ import type {
   ArchiveLedgerEntry,
   FoundRecord,
   IngestedItem,
+  InstantIngestTask,
   JobStatusItem,
   LibraryItem,
   LogEntry,
@@ -24,6 +25,7 @@ export interface PersistedSnapshot {
   library: LibraryItem[];
   ingested: IngestedItem[];
   archiveLedger: ArchiveLedgerEntry[];
+  instantTasks?: InstantIngestTask[];
   logs: LogEntry[];
   jobs: JobStatusItem[];
 }
@@ -246,6 +248,7 @@ export class CloudSubDatabase {
     const secrets = this.getKv<Record<string, unknown>>('secrets') || undefined;
     const wordsReplaceText = this.getKv<string>('words_replace') || undefined;
     const jobs = this.getKv<JobStatusItem[]>('jobs') || undefined;
+    const instantTasks = this.getKv<InstantIngestTask[]>('instant_tasks') || undefined;
 
     const subRows = this.db.prepare('SELECT * FROM subs ORDER BY created_at DESC, id DESC').all() as Array<
       Record<string, unknown>
@@ -360,6 +363,7 @@ export class CloudSubDatabase {
       library,
       ingested,
       archiveLedger,
+      instantTasks,
       logs,
     };
   }
@@ -371,6 +375,7 @@ export class CloudSubDatabase {
       this.setKv('secrets', snapshot.secrets);
       this.setKv('words_replace', snapshot.wordsReplaceText);
       this.setKv('jobs', snapshot.jobs);
+      this.setKv('instant_tasks', (snapshot.instantTasks || []).slice(0, 120));
 
       this.db.exec('DELETE FROM subs');
       const insSub = this.db.prepare(`

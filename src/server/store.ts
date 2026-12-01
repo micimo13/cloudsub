@@ -10,6 +10,7 @@ import type {
   DiscoveredSeriesCandidate,
   FoundRecord,
   IngestedItem,
+  InstantIngestTask,
   JobStatusItem,
   LibraryItem,
   LibraryRectifyApplyResult,
@@ -21,6 +22,7 @@ import type {
   LogLevel,
   MediaCategory,
   MediaRegion,
+  MediaType,
   PanSouItem,
   PendingItem,
   RankingItem,
@@ -38,6 +40,7 @@ import {
   checkEmbyConnectionReal,
   checkin115Real,
   clean115ExpiredStagingReal,
+  delete115Real,
   detectTmdbCrossFormatConflictReal,
   fetchEmbyLibraryReal,
   fetchTmdbDetail,
@@ -73,7 +76,14 @@ import {
 } from './matcher.ts';
 import { aliShareRapidTransferTo115Real, cleanAliTempDirReal } from './rapid115.ts';
 import { embyProxyManager } from './embyProxy.ts';
-import { countStrmFiles, sync115LibraryToStrmReal } from './strm.ts';
+import {
+  cleanupTempStrmSubdir,
+  countStrmFiles,
+  deleteLocalStrmRelPaths,
+  sanitizeFsSegment,
+  sync115LibraryToStrmReal,
+  writeStrmFile,
+} from './strm.ts';
 import { sendWecomRichReal, summarizeArchivedEpisodes, type WecomRichNotice } from './wecom.ts';
 
 interface InternalSecrets {
@@ -109,6 +119,11 @@ export interface InternalConfig {
   emby_url: string;
   emby_proxy_enable: boolean;
   emby_proxy_port: number;
+  instant_enable: boolean;
+  instant_search_prefix: string;
+  instant_temp_subdir: string;
+  instant_temp_ttl_hours: number;
+  instant_auto_subscribe: boolean;
   strm_enable: boolean;
   strm_dir: string;
   strm_base_url: string;
@@ -199,6 +214,7 @@ export class CloudSubStore {
   logs: LogEntry[];
   jobs: JobStatusItem[];
   archiveLedger: ArchiveLedgerEntry[];
+  instantTasks: InstantIngestTask[] = [];
   wordsReplaceText: string;
   pushFail: string;
   auditFindings: AuditFinding[];
@@ -210,6 +226,7 @@ export class CloudSubStore {
   private nextLedgerId = 30;
   private nextIngestId = 40;
   private nextPendingId = 20;
+  private nextInstantId = 1;
 
   // Virtual 115 & Aliyun directory trees (no ttd staging/repeat dirs)
   dirs115Map: Record<string, CloudDirItem[]> = {
@@ -332,6 +349,11 @@ export class CloudSubStore {
       emby_url: process.env.EMBY_URL || '',
       emby_proxy_enable: envProxyPort > 0,
       emby_proxy_port: envProxyPort > 0 ? envProxyPort : 8095,
+      instant_enable: true,
+      instant_search_prefix: '@',
+      instant_temp_subdir: '_temp',
+      instant_temp_ttl_hours: 24,
+      instant_auto_subscribe: true,
       strm_enable: true,
       strm_dir: defaultStrmDir,
       strm_base_url: process.env.CLOUDSUB_STRM_BASE_URL || `http://127.0.0.1:${process.env.PORT || 3000}`,
@@ -1212,6 +1234,15 @@ export class CloudSubStore {
         last_summary: '定期全量对账 115 媒体库与本地 STRM/外挂字幕，并清理云盘已删的孤立条目',
       },
       {
+        key: 'instant_cleanup',
+        name: '即时点播临时清理',
+        interval_label: '每 15 分钟',
+        enabled: true,
+        last_run_at: 0,
+        last_status: 'ok',
+        last_summary: '自动清理超期的临时点播 .strm 目录，不影响已归档正式库与已完成订阅',
+      },
+      {
         key: 'daily',
         name: '每日日报',
         interval_label: '每日 09:00',
@@ -1408,6 +1439,17 @@ export class CloudSubStore {
         strmJob.enabled = Boolean(this.cfg.strm_enable);
         strmJob.interval_label = `每 ${Math.max(1, this.cfg.job_strm_sync_hours || 6)} 小时`;
       }
+      if (!this.jobs.some((j) => j.key === 'instant_cleanup')) {
+        this.jobs.push({
+          key: 'instant_cleanup',
+          name: '即时点播临时清理',
+          interval_label: '每 15 分钟',
+          enabled: Boolean(this.cfg.instant_enable),
+          last_run_at: 0,
+          last_status: 'ok',
+          last_summary: '自动清理超期的临时点播 .strm 目录，不影响已归档正式库与已完成订阅',
+        });
+      }
       this.subs = (snap.subs || []).map((s) => {
         const display = (s.official || s.title || '').trim() || `TMDB #${s.tmdb_id}`;
         return { ...s, title: (s.title || display).trim(), official: display };
@@ -1418,6 +1460,11 @@ export class CloudSubStore {
       this.library = snap.library || [];
       this.ingested = snap.ingested || [];
       this.archiveLedger = snap.archiveLedger || [];
+      this.instantTasks = (snap.instantTasks || []).map((task) =>
+        task.status === 'searching'
+          ? { ...task, status: 'failed', stage_msg: '服务重启中断了进行中的即时入库任务，可重新触发' }
+          : task
+      );
       this.logs = snap.logs || [];
       this.syncSequenceCounters();
     } else {
@@ -1523,6 +1570,7 @@ export class CloudSubStore {
     this.nextLedgerId = maxId(this.archiveLedger, 30);
     this.nextIngestId = maxId(this.ingested, 40);
     this.nextPendingId = maxId(this.pending, 20);
+    this.nextInstantId = maxId(this.instantTasks, 0);
   }
 
   persist(): void {
@@ -1538,6 +1586,7 @@ export class CloudSubStore {
         library: this.library,
         ingested: this.ingested,
         archiveLedger: this.archiveLedger,
+        instantTasks: this.instantTasks,
         logs: this.logs,
         jobs: this.jobs,
       });
@@ -1554,6 +1603,7 @@ export class CloudSubStore {
     this.library = [];
     this.ingested = [];
     this.archiveLedger = [];
+    this.instantTasks = [];
     this.logs = [];
     this.addLog('INFO', '纯净重置', '已清空内置演示数据并保留网盘/服务配置，系统已进入纯净生产状态');
     this.persist();
@@ -1609,7 +1659,7 @@ export class CloudSubStore {
       has_wecom_secret: Boolean(this.secrets.wecom_secret),
       ext_token_count: this.secrets.ext_tokens.length,
       db_path: this.db.dbPath,
-      strm_count: countStrmFiles(this.cfg.strm_dir),
+      strm_count: countStrmFiles(this.cfg.strm_dir, [this.cfg.instant_temp_subdir || '_temp']),
       emby_proxy_status: embyProxyManager.getStatus(),
       web_auth_enabled: Boolean((process.env.CLOUDSUB_WEB_PASSWORD || '').trim()),
     };
@@ -2643,6 +2693,7 @@ export class CloudSubStore {
       pruneOrphans: this.cfg.strm_prune_orphans !== false,
       syncSubtitles: this.cfg.strm_sync_subtitles !== false,
       deleteCloudOnMissing: Boolean(this.cfg.strm_delete_cloud_on_missing),
+      skipTopDirs: [this.cfg.instant_temp_subdir || '_temp'],
     });
     this.addLog(res.ok && !res.circuitBroken ? 'INFO' : 'WARN', 'STRM同步', res.msg);
     if (
@@ -2660,8 +2711,618 @@ export class CloudSubStore {
     this.persist();
     return {
       ...res,
-      strmCount: countStrmFiles(this.cfg.strm_dir),
+      strmCount: countStrmFiles(this.cfg.strm_dir, [this.cfg.instant_temp_subdir || '_temp']),
     };
+  }
+
+  /**
+   * Emby Instant Ingest ("搜索即时入库 + 边看边归档 + 自动加入已完成订阅洗版 + 定时清理临时目录"):
+   * Starts immediately (non-blocking), writes temporary STRM into <strm_dir>/_temp right after 115 receive
+   * so Emby can play in seconds, then completes formal rename/move/STRM archiving seamlessly in background.
+   */
+  triggerInstantIngestReal(params: {
+    query: string;
+    source: 'emby_search' | 'api' | 'ui';
+    autoSubscribe?: boolean;
+  }): { ok: boolean; deduplicated?: boolean; task?: InstantIngestTask; msg: string } {
+    const cleanQuery = String(params.query || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    if (cleanQuery.length < 2) {
+      return { ok: false, msg: '搜索片名至少需要 2 个字符' };
+    }
+    if (!this.secrets.cookie115.trim()) {
+      return { ok: false, msg: '未登录 115 网盘，无法执行即时点播入库' };
+    }
+    if (!this.cfg.pansou_url.trim()) {
+      return { ok: false, msg: '未配置 PanSou 搜索地址，无法自动检索网盘资源' };
+    }
+
+    const now = nowSec();
+    const normQ = cleanQuery.toLowerCase().replace(/\s+/g, ' ');
+    const inFlight = this.instantTasks.find(
+      (t) =>
+        t.query.toLowerCase().replace(/\s+/g, ' ') === normQ &&
+        (t.status === 'searching' || t.status === 'temp_ready') &&
+        now - t.created_at < 300
+    );
+    if (inFlight) {
+      return {
+        ok: true,
+        deduplicated: true,
+        task: inFlight,
+        msg: `「${cleanQuery}」正在处理中（${inFlight.stage_msg}）`,
+      };
+    }
+
+    const ttlHours = Math.max(1, Math.min(720, Number(this.cfg.instant_temp_ttl_hours || 24)));
+    const task: InstantIngestTask = {
+      id: ++this.nextInstantId,
+      query: cleanQuery,
+      source: params.source,
+      title: cleanQuery,
+      year: '',
+      poster: '',
+      status: 'searching',
+      stage_msg: '正在检索 TMDB 与 PanSou 网盘资源…',
+      file_count: 0,
+      expires_at: now + ttlHours * 3600,
+      created_at: now,
+      updated_at: now,
+    };
+
+    this.instantTasks.unshift(task);
+    if (this.instantTasks.length > 120) this.instantTasks.length = 120;
+    const srcLabel =
+      params.source === 'emby_search' ? 'Emby搜索' : params.source === 'api' ? '外部API' : '面板触发';
+    this.addLog('INFO', '即时点播', `[${srcLabel}] 收到即时入库请求：「${cleanQuery}」`);
+    this.persist();
+
+    void this.executeInstantIngestTask(task.id, params.autoSubscribe);
+
+    return {
+      ok: true,
+      task,
+      msg: `已启动「${cleanQuery}」即时入库（约 10–25 秒出现在 Emby 临时点播库，并自动边看边归档）`,
+    };
+  }
+
+  private async executeInstantIngestTask(taskId: number, autoSubscribeOverride?: boolean): Promise<void> {
+    const getTask = () => this.instantTasks.find((t) => t.id === taskId);
+    const updateTask = (patch: Partial<InstantIngestTask>) => {
+      const t = getTask();
+      if (!t) return;
+      Object.assign(t, patch, { updated_at: nowSec() });
+      this.persist();
+    };
+
+    const task = getTask();
+    if (!task) return;
+
+    try {
+      // 1. Parse optional year hint (e.g. "沙丘 2021") and query TMDB
+      const yearHintMatch = task.query.match(/\b((?:19|20)\d{2})\b/);
+      const hintYear = yearHintMatch ? yearHintMatch[1] : '';
+      const searchTitle = task.query.replace(/\b(?:19|20)\d{2}\b/g, '').trim() || task.query;
+
+      let tmdbId = 0;
+      let mediaType: MediaType = 'movie';
+      let title = searchTitle;
+      let year = hintYear;
+      let poster = '';
+      let overview = '';
+      let genres: string[] = [];
+      let region: MediaRegion = '华语';
+      let totalEps = 1;
+      let seasonMap: Subscription['season_map'] = undefined;
+      let tmdbStatus = '';
+
+      if (this.secrets.tmdb_api_key.trim()) {
+        const tmdbRes = await searchTmdb({
+          kw: searchTitle,
+          kind: 'multi',
+          apiKey: this.secrets.tmdb_api_key,
+          base: this.cfg.tmdb_base,
+        });
+        const tmdbHits = tmdbRes.ok ? tmdbRes.items : [];
+        if (tmdbHits.length > 0) {
+          const normTarget = normalizeText(searchTitle);
+          const ranked = [...tmdbHits].sort((a, b) => {
+            const aExact = normalizeText(a.title) === normTarget ? 10 : 0;
+            const bExact = normalizeText(b.title) === normTarget ? 10 : 0;
+            const aYr = hintYear && a.year === hintYear ? 8 : 0;
+            const bYr = hintYear && b.year === hintYear ? 8 : 0;
+            return bExact + bYr - (aExact + aYr);
+          });
+          const best = ranked[0];
+          tmdbId = best.tmdb_id;
+          mediaType = best.media_type;
+          title = best.title || searchTitle;
+          year = best.year || hintYear;
+          poster = best.poster || '';
+          overview = best.overview || '';
+          genres = best.genres || [];
+          region = best.region || inferSmartRegion({ title, overview });
+          totalEps = best.episodes || 1;
+
+          const detailRes = await fetchTmdbDetail({
+            tmdbId,
+            mediaType,
+            apiKey: this.secrets.tmdb_api_key,
+            base: this.cfg.tmdb_base,
+          });
+          const detail = detailRes.ok ? detailRes.item : undefined;
+          if (detail) {
+            title = detail.title || title;
+            year = detail.year || year;
+            poster = detail.poster || poster;
+            overview = detail.overview || overview;
+            genres = detail.genres?.length ? detail.genres : genres;
+            region = detail.region || region;
+            totalEps = detail.episodes || totalEps;
+            seasonMap = detail.season_map;
+            tmdbStatus = detail.tmdb_status || '';
+          }
+        }
+      }
+
+      updateTask({
+        tmdb_id: tmdbId || undefined,
+        media_type: mediaType,
+        title,
+        year,
+        poster,
+        stage_msg: `已识别《${title}${year ? ` (${year})` : ''}》，正在搜索并验活网盘资源…`,
+      });
+
+      // 2. Search PanSou & score + live-verify top candidates
+      const psRes = await searchPanSouReal({
+        pansouUrl: this.cfg.pansou_url,
+        kw: title,
+      });
+      if (!psRes.ok || psRes.items.length === 0) {
+        updateTask({
+          status: 'failed',
+          stage_msg: psRes.error || `PanSou 未搜到《${title}》的网盘资源`,
+        });
+        this.addLog('WARN', '即时点播', `《${title}》即时入库未搜到资源：${psRes.error || '0 条结果'}`);
+        return;
+      }
+
+      const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+      const canAli = Boolean(this.secrets.ali_refresh_token.trim() && !this.cfg.ali_auth_circuit_open);
+
+      const scored = psRes.items
+        .filter((it) => (it.cloud === '115' || (it.cloud === 'aliyun' && canAli)) && isValidCloudShareUrl(it.url))
+        .map((it) => {
+          const m = evaluateMatchAndNaming({
+            subTitle: title,
+            subYear: year,
+            tmdbId,
+            mediaType,
+            genres,
+            region,
+            overview,
+            note: it.note,
+            excludeWords: this.cfg.exclude_words,
+            noiseWords: this.cfg.noise_words,
+            minScore: Math.max(0.55, this.cfg.min_score - 0.1),
+            categoryDirs: this.cfg.category_dirs,
+            customReplaceRules: customRules,
+            seasonMap,
+          });
+          // Prefer 115 slightly over Aliyun for faster instant playback
+          const rankScore = m.score + (it.cloud === '115' ? 0.06 : 0) + (m.quality_rank >= 40 ? 0.04 : 0);
+          return { item: it, match: m, rankScore };
+        })
+        .filter((x) => x.match.score >= Math.max(0.55, this.cfg.min_score - 0.12) && x.match.verdict !== 'rejected')
+        .sort((a, b) => b.rankScore - a.rankScore);
+
+      if (scored.length === 0) {
+        updateTask({
+          status: 'failed',
+          stage_msg: `搜到 ${psRes.items.length} 条结果，但无满足匹配度要求的 115/阿里资源`,
+        });
+        this.addLog('WARN', '即时点播', `《${title}》搜到 ${psRes.items.length} 条结果但均未过匹配门槛`);
+        return;
+      }
+
+      let chosen: (typeof scored)[number] | null = null;
+      let fallbackUnknown: (typeof scored)[number] | null = null;
+      for (const cand of scored.slice(0, 6)) {
+        const v = await verifyShareLinkAliveReal({
+          cloud: cand.item.cloud,
+          url: cand.item.url,
+          pw: cand.item.pw,
+          cookie115: this.secrets.cookie115,
+        });
+        if (v.status === 'ok') {
+          chosen = cand;
+          break;
+        }
+        if (v.status === 'unknown' && !fallbackUnknown) {
+          fallbackUnknown = cand;
+        }
+      }
+      chosen = chosen || fallbackUnknown;
+
+      if (!chosen) {
+        updateTask({
+          status: 'failed',
+          stage_msg: '候选网盘分享链接验活均已失效，请换个片名重试',
+        });
+        this.addLog('WARN', '即时点播', `《${title}》前 ${Math.min(6, scored.length)} 条候选链接验活均失效`);
+        return;
+      }
+
+      updateTask({
+        cloud: chosen.item.cloud,
+        share_url: chosen.item.url,
+        share_note: chosen.item.note,
+        score: Number(chosen.match.score.toFixed(2)),
+        stage_msg: `已锁定${chosen.item.cloud === '115' ? ' 115 ' : '阿里云盘'}有效资源，正在高优先级转存并写入临时点播…`,
+      });
+
+      const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp');
+      const strmRoot = path.resolve(this.cfg.strm_dir || path.resolve(process.cwd(), 'data', 'strm'));
+      const tempRootFull = path.resolve(strmRoot, tempSub);
+      const cls = classifyMediaCategory({
+        mediaType,
+        genres,
+        region,
+        categoryDirs: this.cfg.category_dirs,
+        title,
+        overview,
+      });
+
+      // 3. High-priority transfer + instant temp STRM generation + seamless background formal archiving
+      let formalArchivePath = '';
+      let archivedFids: string[] = [];
+      let formalStrmPaths: string[] = [];
+      let receivedCount = 0;
+
+      if (chosen.item.cloud === '115') {
+        const recv = await runWith115Priority('high', () =>
+          receiveAndArchive115Real({
+            cookie: this.secrets.cookie115,
+            shareUrl: chosen!.item.url,
+            sharePw: chosen!.item.pw,
+            stagingCid: this.cfg.cdir_cid || '0',
+            libraryRootCid: this.cfg.library_root_cid || '0',
+            title,
+            year,
+            tmdbId,
+            mediaType,
+            genres,
+            region,
+            overview,
+            seasonMap,
+            allSubs: this.subs,
+            customReplaceRules: customRules,
+            categoryDirs: this.cfg.category_dirs,
+            upgradeDeleteOld: this.cfg.upgrade_delete_old,
+            strmConfig: {
+              enable: true,
+              dir: this.cfg.strm_dir,
+              baseUrl: this.cfg.strm_base_url,
+              secret: this.secrets.strm_secret,
+            },
+            onVideosReady: async ({ showDirName, archivePath, videos }) => {
+              const safeShowDir = sanitizeFsSegment(showDirName);
+              const writtenTempRels: string[] = [];
+              for (const v of videos) {
+                const relSegs = [tempSub, safeShowDir, ...(v.seasonDir ? [v.seasonDir] : [])];
+                const wr = writeStrmFile({
+                  strmRoot: this.cfg.strm_dir,
+                  baseUrl: this.cfg.strm_base_url,
+                  secret: this.secrets.strm_secret,
+                  relativeSegments: relSegs,
+                  mediaFileName: v.finalName,
+                  pickCode: v.pickCode,
+                });
+                if (wr.ok && wr.strmPath && wr.strmPath.startsWith(strmRoot + path.sep)) {
+                  writtenTempRels.push(path.relative(strmRoot, wr.strmPath).split(path.sep).join('/'));
+                }
+              }
+              updateTask({
+                status: 'temp_ready',
+                temp_dir_rel: `${tempSub}/${safeShowDir}`,
+                temp_strm_paths: writtenTempRels,
+                formal_archive_path: archivePath,
+                file_count: videos.length,
+                stage_msg: `临时点播已就绪（${writtenTempRels.length} 个 STRM），Emby 可立即观看；后台正在边看边归档至正式库…`,
+              });
+              this.addLog(
+                'INFO',
+                '即时点播',
+                `《${title}》已写入 ${writtenTempRels.length} 个临时点播 STRM（${tempSub}/${safeShowDir}），正在刷新 Emby 并异步归档正式库`
+              );
+              if (this.cfg.emby_url && this.secrets.emby_api_key) {
+                await triggerEmbyRefreshReal({
+                  embyUrl: this.cfg.emby_url,
+                  apiKey: this.secrets.emby_api_key,
+                  paths: [path.resolve(tempRootFull, safeShowDir), tempRootFull],
+                });
+              }
+            },
+          })
+        );
+
+        if (!recv.ok) {
+          updateTask({ status: 'failed', stage_msg: recv.msg });
+          this.addLog('WARN', '即时点播', `《${title}》115 转存归档失败：${recv.msg}`);
+          return;
+        }
+        receivedCount = recv.receivedCount;
+        formalArchivePath = recv.archivePath || `${cls.categoryFolder}/${cls.subCategory}/${title}`;
+        archivedFids = recv.archivedFids || [];
+        formalStrmPaths = recv.formalStrmRelPaths || [];
+      } else {
+        // Aliyun rapid transfer -> 115 -> archive
+        const rapid = await runWith115Priority('high', () =>
+          aliShareRapidTransferTo115Real({
+            cookie115: this.secrets.cookie115,
+            aliRefreshToken: this.secrets.ali_refresh_token,
+            onRotatedAliToken: (newRt: string) => {
+              this.secrets.ali_refresh_token = newRt;
+              this.persist();
+            },
+            onAliFatalAuth: () => {
+              this.cfg.ali_auth_circuit_open = true;
+              this.persist();
+            },
+            aliParentId: this.cfg.ali_parent_id || 'root',
+            libraryRootCid: this.cfg.library_root_cid || '0',
+            shareUrl: chosen!.item.url,
+            sharePw: chosen!.item.pw,
+            title,
+            year,
+            tmdbId,
+            mediaType,
+            genres,
+            region,
+            overview,
+            seasonMap,
+            allSubs: this.subs,
+            customReplaceRules: customRules,
+            categoryDirs: this.cfg.category_dirs,
+            upgradeDeleteOld: this.cfg.upgrade_delete_old,
+            strmConfig: {
+              enable: true,
+              dir: this.cfg.strm_dir,
+              baseUrl: this.cfg.strm_base_url,
+              secret: this.secrets.strm_secret,
+            },
+          })
+        );
+        if (!rapid.ok) {
+          updateTask({ status: 'failed', stage_msg: rapid.msg });
+          this.addLog('WARN', '即时点播', `《${title}》阿里秒传归档失败：${rapid.msg}`);
+          return;
+        }
+        receivedCount = rapid.rapidCount || 1;
+        formalArchivePath = `${cls.categoryFolder}/${cls.subCategory}/${title}${year ? ` (${year})` : ''}`;
+      }
+
+      // 4. Refresh Emby formal library & record Ingested ledger
+      embyProxyManager.clearMediaCache();
+      let embyRefreshed = false;
+      if (this.cfg.emby_url && this.secrets.emby_api_key) {
+        const rf = await triggerEmbyRefreshReal({
+          embyUrl: this.cfg.emby_url,
+          apiKey: this.secrets.emby_api_key,
+        });
+        embyRefreshed = rf.ok;
+      }
+
+      const doneAt = nowSec();
+      this.ingested.unshift({
+        id: ++this.nextIngestId,
+        tmdb_id: tmdbId || undefined,
+        title,
+        media_type: mediaType,
+        category: cls.category,
+        sub_category: cls.subCategory,
+        archive_path: `${this.cfg.library_root_path}/${formalArchivePath}`,
+        quality: chosen.match.tag_string || '原画直连',
+        emby_refresh_status: embyRefreshed ? '自动刷新成功' : '等待下次扫描',
+        ts: doneAt,
+      });
+      if (this.ingested.length > 500) this.ingested.length = 500;
+
+      // 5. Optional: Auto-add as Completed Subscription for future 4K/REMUX upgrading
+      const shouldAutoSub =
+        autoSubscribeOverride !== undefined ? autoSubscribeOverride : Boolean(this.cfg.instant_auto_subscribe);
+      let linkedSubId: number | undefined;
+      let subCreated = false;
+      if (shouldAutoSub && tmdbId > 0) {
+        const existingSub = this.subs.find((s) => s.tmdb_id === tmdbId && s.media_type === mediaType);
+        if (existingSub) {
+          linkedSubId = existingSub.id;
+        } else {
+          const added = this.addSubscription({
+            tmdb_id: tmdbId,
+            media_type: mediaType,
+            title,
+            year,
+            poster,
+            overview,
+            genres,
+            region,
+          });
+          added.status = 'done';
+          added.state = 'done';
+          added.have_eps = Math.max(receivedCount, totalEps || 1);
+          added.total_eps = Math.max(added.total_eps, added.have_eps);
+          added.missing_eps = 0;
+          if (seasonMap && seasonMap.length > 0) added.season_map = seasonMap;
+          if (tmdbStatus) added.tmdb_status = tmdbStatus;
+          added.last_poll_at = doneAt;
+          added.state_detail =
+            this.cfg.done_action === 'keep'
+              ? `即时入库·已完成（每 ${Math.max(24, this.cfg.done_poll_hours || 480)} 小时巡检洗版）`
+              : '即时入库·已完成（如需自动洗版请在设置开启「完结后保留低频洗版」）';
+          linkedSubId = added.id;
+          subCreated = true;
+        }
+      }
+
+      const subNote = subCreated
+        ? '，已自动加入「已完成订阅」供后续洗版'
+        : linkedSubId
+          ? '，已关联现有订阅'
+          : '';
+      const ttlHours = Math.max(1, Math.min(720, Number(this.cfg.instant_temp_ttl_hours || 24)));
+      updateTask({
+        status: 'archived',
+        formal_archive_path: formalArchivePath,
+        archived_fids: archivedFids,
+        formal_strm_paths: formalStrmPaths,
+        file_count: Math.max(getTask()?.file_count || 0, receivedCount),
+        sub_id: linkedSubId,
+        sub_created: subCreated,
+        archived_at: doneAt,
+        stage_msg: `已完成正式归档（${formalArchivePath}，共 ${Math.max(receivedCount, 1)} 个视频）${subNote}；临时目录将于 ${ttlHours}h 后自动清理`,
+      });
+      this.addLog(
+        'INFO',
+        '即时点播',
+        `《${title}》边看边归档完成 → 「${formalArchivePath}」（${receivedCount} 个视频${subNote}）`
+      );
+      this.persist();
+    } catch (err) {
+      updateTask({
+        status: 'failed',
+        stage_msg: `即时入库异常：${(err as Error).message}`,
+      });
+      this.addLog('ERROR', '即时点播', `《${task.title}》即时入库异常：${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Cleans expired temporary STRM files under <strm_dir>/_temp (never touches formal library or 115 formal files).
+   * When forceTaskId is provided, cleans that task's temp STRMs immediately regardless of TTL.
+   */
+  async cleanupExpiredInstantTempReal(forceTaskId?: number): Promise<{
+    ok: boolean;
+    cleanedTasks: number;
+    removedFiles: number;
+    msg: string;
+  }> {
+    const now = nowSec();
+    const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp');
+    let cleanedTasks = 0;
+    let removedFiles = 0;
+
+    for (const task of this.instantTasks) {
+      if (task.cleaned_at) continue;
+      if (!task.temp_dir_rel && (!task.temp_strm_paths || task.temp_strm_paths.length === 0)) continue;
+      const isForced = forceTaskId !== undefined && task.id === forceTaskId;
+      const isExpired = forceTaskId === undefined && task.expires_at > 0 && task.expires_at <= now;
+      if (!isForced && !isExpired) continue;
+
+      const res = cleanupTempStrmSubdir({
+        strmRoot: this.cfg.strm_dir,
+        tempSubdir: tempSub,
+        targetDirRel: task.temp_dir_rel,
+        targetFileRels: task.temp_strm_paths,
+      });
+      removedFiles += res.removedFiles;
+      cleanedTasks += 1;
+      task.cleaned_at = now;
+      task.updated_at = now;
+    }
+
+    if (cleanedTasks > 0) {
+      if (this.cfg.emby_url && this.secrets.emby_api_key) {
+        const tempRootFull = path.resolve(this.cfg.strm_dir, tempSub);
+        await triggerEmbyRefreshReal({
+          embyUrl: this.cfg.emby_url,
+          apiKey: this.secrets.emby_api_key,
+          paths: [tempRootFull],
+        });
+      }
+      const msg = `已清理 ${cleanedTasks} 项过期临时点播（移除 ${removedFiles} 个临时 STRM），正式媒体库文件已保留`;
+      this.addLog('INFO', '临时点播清理', msg);
+      this.persist();
+      return { ok: true, cleanedTasks, removedFiles, msg };
+    }
+
+    return { ok: true, cleanedTasks: 0, removedFiles: 0, msg: '当前没有需要清理的过期临时点播目录' };
+  }
+
+  /**
+   * One-click reject for an unsatisfactory instant-ingested title:
+   * Removes temp STRMs + formal STRMs, optionally moves archived 115 files to 115 Recycle Bin
+   * and removes the auto-created subscription.
+   */
+  async rejectInstantTaskReal(params: {
+    taskId: number;
+    deleteCloud?: boolean;
+    removeSub?: boolean;
+  }): Promise<{ ok: boolean; msg: string }> {
+    const task = this.instantTasks.find((t) => t.id === params.taskId);
+    if (!task) return { ok: false, msg: '未找到该即时点播记录' };
+
+    const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp');
+    const tempRemoved = cleanupTempStrmSubdir({
+      strmRoot: this.cfg.strm_dir,
+      tempSubdir: tempSub,
+      targetDirRel: task.temp_dir_rel,
+      targetFileRels: task.temp_strm_paths,
+    }).removedFiles;
+
+    const formalRemoved =
+      task.formal_strm_paths && task.formal_strm_paths.length > 0
+        ? deleteLocalStrmRelPaths(this.cfg.strm_dir, task.formal_strm_paths)
+        : 0;
+
+    let cloudRemoved = 0;
+    let cloudErr = '';
+    if (params.deleteCloud !== false && task.archived_fids && task.archived_fids.length > 0 && this.secrets.cookie115.trim()) {
+      const del = await runWith115Priority('high', () =>
+        delete115Real(this.secrets.cookie115, task.archived_fids!)
+      );
+      if (del.ok) {
+        cloudRemoved = task.archived_fids.length;
+      } else {
+        cloudErr = del.error || '115 删除失败';
+      }
+    }
+
+    let subRemoved = false;
+    if (params.removeSub !== false && task.sub_created && task.sub_id) {
+      const idx = this.subs.findIndex((s) => s.id === task.sub_id);
+      if (idx >= 0) {
+        this.subs.splice(idx, 1);
+        subRemoved = true;
+      }
+    }
+
+    const now = nowSec();
+    task.status = 'rejected';
+    task.cleaned_at = now;
+    task.updated_at = now;
+    const parts: string[] = [];
+    if (tempRemoved > 0) parts.push(`删除临时 STRM ${tempRemoved} 个`);
+    if (formalRemoved > 0) parts.push(`删除正式 STRM ${formalRemoved} 个`);
+    if (cloudRemoved > 0) parts.push(`115 文件移入回收站 ${cloudRemoved} 个`);
+    if (subRemoved) parts.push('移除自动创建的已完成订阅');
+    if (cloudErr) parts.push(`云盘删除提示：${cloudErr}`);
+    task.stage_msg = `已剔除不满意资源（${parts.join('，') || '已清理记录'}）`;
+
+    embyProxyManager.clearMediaCache();
+    if (this.cfg.emby_url && this.secrets.emby_api_key) {
+      await triggerEmbyRefreshReal({
+        embyUrl: this.cfg.emby_url,
+        apiKey: this.secrets.emby_api_key,
+      });
+    }
+
+    this.addLog('INFO', '即时点播剔除', `《${task.title}》${task.stage_msg}`);
+    this.persist();
+    return { ok: true, msg: task.stage_msg };
   }
 
   async syncEmbyLibraryReal(): Promise<{ items: number; files: number; live: boolean; msg: string }> {
@@ -4586,6 +5247,7 @@ export class CloudSubStore {
         'clean_115_days',
         'clean_ali_days',
         'emby_proxy_port',
+        'instant_temp_ttl_hours',
         'strm_cache_min',
         'job_watchdog_min',
         'job_skipwatch_min',
@@ -4608,6 +5270,8 @@ export class CloudSubStore {
         'emby_truth',
         'emby_auto_refresh',
         'emby_proxy_enable',
+        'instant_enable',
+        'instant_auto_subscribe',
         'strm_enable',
         'strm_prune_orphans',
         'strm_sync_subtitles',
@@ -4630,6 +5294,8 @@ export class CloudSubStore {
         'ali_parent_id',
         'ali_path',
         'emby_url',
+        'instant_search_prefix',
+        'instant_temp_subdir',
         'strm_dir',
         'strm_base_url',
         'tmdb_base',

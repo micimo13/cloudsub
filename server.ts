@@ -48,6 +48,7 @@ import {
   resolve115VideoPlayReal,
   rewrite115M3u8ToProxy,
   sanitizeClientUserAgent,
+  sanitizeFsSegment,
   UA_115_PLAY,
   verifyHlsTargetUrl,
   verifyPickCodeSig,
@@ -356,6 +357,31 @@ async function startServer() {
       record_id: result.record?.id,
       archive_path: result.record?.archive_path,
     });
+  });
+
+  app.get('/api/ext/instant', (_req, res) => {
+    const items = store.instantTasks.slice(0, 50);
+    res.json({ ok: true, items, count: items.length });
+  });
+
+  app.post('/api/ext/instant', (req, res) => {
+    if (res.locals.extPerm !== 'rw') {
+      res.status(403).json({ error: 'read-only token cannot trigger instant ingest' });
+      return;
+    }
+    const query = String(req.body?.query || '').trim();
+    const autoSubscribe =
+      typeof req.body?.auto_subscribe === 'boolean' ? req.body.auto_subscribe : undefined;
+    const result = store.triggerInstantIngestReal({
+      query,
+      source: 'api',
+      autoSubscribe,
+    });
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(result.deduplicated ? 200 : 202).json(result);
   });
 
   // =========================================================================
@@ -1517,6 +1543,11 @@ async function startServer() {
         strmRoot: store.cfg.strm_dir,
         strmCacheMin: store.cfg.strm_cache_min,
         strmRedirectMode: store.cfg.strm_redirect_mode,
+        instantEnable: Boolean(store.cfg.instant_enable),
+        instantSearchPrefix: store.cfg.instant_search_prefix || '@',
+        onInstantSearch: (query) => {
+          store.triggerInstantIngestReal({ query, source: 'emby_search' });
+        },
         onLog: (level, stage, msg) => store.addLog(level, stage, msg),
         handleStrmPlay,
         handleStrmHls,
@@ -1530,6 +1561,49 @@ async function startServer() {
 
   app.get('/api/emby-proxy/status', (_req, res) => {
     res.json({ ok: true, status: embyProxyManager.getStatus() });
+  });
+
+  app.get('/api/instant/tasks', (_req, res) => {
+    res.json({ ok: true, items: store.instantTasks });
+  });
+
+  app.post('/api/instant/trigger', (req, res) => {
+    const query = String(req.body?.query || '').trim();
+    const autoSubscribe =
+      typeof req.body?.auto_subscribe === 'boolean' ? req.body.auto_subscribe : undefined;
+    const result = store.triggerInstantIngestReal({
+      query,
+      source: 'ui',
+      autoSubscribe,
+    });
+    res.status(result.ok ? (result.deduplicated ? 200 : 202) : 400).json(result);
+  });
+
+  app.post('/api/instant/tasks/:id/clean-temp', async (req, res) => {
+    const taskId = Number(req.params.id);
+    if (!Number.isInteger(taskId) || taskId <= 0) {
+      res.status(400).json({ ok: false, msg: '无效的任务 ID' });
+      return;
+    }
+    const result = await store.cleanupExpiredInstantTempReal(taskId);
+    res.json(result);
+  });
+
+  app.post('/api/instant/tasks/:id/reject', async (req, res) => {
+    const taskId = Number(req.params.id);
+    if (!Number.isInteger(taskId) || taskId <= 0) {
+      res.status(400).json({ ok: false, msg: '无效的任务 ID' });
+      return;
+    }
+    const deleteCloud = req.body?.delete_cloud !== false;
+    const removeSub = req.body?.remove_sub !== false;
+    const result = await store.rejectInstantTaskReal({ taskId, deleteCloud, removeSub });
+    res.status(result.ok ? 200 : 404).json(result);
+  });
+
+  app.post('/api/instant/cleanup-expired', async (_req, res) => {
+    const result = await store.cleanupExpiredInstantTempReal();
+    res.json(result);
   });
 
   app.post('/api/strm/sync', async (_req, res) => {
@@ -1579,6 +1653,10 @@ async function startServer() {
       job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
       job.last_summary = strmRes.msg;
       job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
+    } else if (key === 'instant_cleanup') {
+      const cleanRes = await store.cleanupExpiredInstantTempReal();
+      job.last_status = cleanRes.ok ? 'ok' : 'warn';
+      job.last_summary = cleanRes.msg;
     } else if (key === 'clean_empty') {
       const parts: string[] = [];
       let anyWarn = false;
@@ -2027,6 +2105,7 @@ async function startServer() {
       'clean_115_days',
       'clean_ali_days',
       'emby_proxy_port',
+      'instant_temp_ttl_hours',
       'strm_cache_min',
       'job_watchdog_min',
       'job_skipwatch_min',
@@ -2043,6 +2122,10 @@ async function startServer() {
         (store.cfg as unknown as Record<string, unknown>)[k] = Number(body[k]);
       }
     }
+    store.cfg.instant_temp_ttl_hours = Math.max(
+      1,
+      Math.min(720, Math.round(Number(store.cfg.instant_temp_ttl_hours || 24)))
+    );
 
     const boolFields = [
       'auto_transfer',
@@ -2050,6 +2133,8 @@ async function startServer() {
       'emby_truth',
       'emby_auto_refresh',
       'emby_proxy_enable',
+      'instant_enable',
+      'instant_auto_subscribe',
       'strm_enable',
       'strm_prune_orphans',
       'strm_sync_subtitles',
@@ -2083,6 +2168,10 @@ async function startServer() {
       strmJob.enabled = Boolean(store.cfg.strm_enable);
       strmJob.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
     }
+    const instantCleanJob = store.jobs.find((j) => j.key === 'instant_cleanup');
+    if (instantCleanJob) {
+      instantCleanJob.enabled = Boolean(store.cfg.instant_enable);
+    }
 
     const requiredStringFields = [
       'done_action',
@@ -2106,6 +2195,24 @@ async function startServer() {
       if (typeof body[k] === 'string' && body[k].trim() !== '') {
         (store.cfg as unknown as Record<string, unknown>)[k] = body[k].trim();
       }
+    }
+
+    if (typeof body.instant_search_prefix === 'string' && body.instant_search_prefix.trim() !== '') {
+      const prefix = body.instant_search_prefix.trim();
+      if (prefix.length > 8 || /\s/.test(prefix)) {
+        res.status(400).json({ ok: false, msg: '搜索触发前缀不能包含空格且不超过 8 个字符（推荐 @ 或 搜:）' });
+        return;
+      }
+      store.cfg.instant_search_prefix = prefix;
+    }
+
+    if (typeof body.instant_temp_subdir === 'string' && body.instant_temp_subdir.trim() !== '') {
+      const safeSub = sanitizeFsSegment(body.instant_temp_subdir.trim());
+      if (!safeSub || safeSub === '.' || safeSub === '..') {
+        res.status(400).json({ ok: false, msg: '临时点播子目录名无效（推荐 _temp）' });
+        return;
+      }
+      store.cfg.instant_temp_subdir = safeSub;
     }
 
     if (body.strm_redirect_mode === '302' || body.strm_redirect_mode === 'proxy') {

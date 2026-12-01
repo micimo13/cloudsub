@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import type {
   CloudDirItem,
   DiscoveredSeriesCandidate,
@@ -1596,6 +1597,16 @@ export async function receiveAndArchive115Real(params: {
     baseUrl: string;
     secret: string;
   };
+  onVideosReady?: (info: {
+    showDirName: string;
+    archivePath: string;
+    videos: Array<{
+      fid: string;
+      pickCode: string;
+      finalName: string;
+      seasonDir?: string;
+    }>;
+  }) => Promise<void> | void;
 }): Promise<{
   ok: boolean;
   receivedCount: number;
@@ -1607,6 +1618,9 @@ export async function receiveAndArchive115Real(params: {
   routedOtherCount?: number;
   discoveredSeries?: DiscoveredSeriesCandidate[];
   finalCid?: string;
+  archivePath?: string;
+  archivedFids?: string[];
+  formalStrmRelPaths?: string[];
   msg: string;
 }> {
   const parsed = parse115ShareUrl(params.shareUrl);
@@ -2013,9 +2027,42 @@ export async function receiveAndArchive115Real(params: {
     }
 
     const renamedFiles: Array<{ oldName: string; newName: string }> = [];
+    const archivedFids: string[] = [];
+    const formalStrmRelPaths: string[] = [];
     let strmGenerated = 0;
     let upgradedCleaned = 0;
     let lastDestCid = params.libraryRootCid;
+    const formalArchivePath = `${catRootName}/${cls.subCategory}/${showDirName}`;
+
+    // Instant-playback hook: fires right after 115 receive + video discovery & naming plan,
+    // BEFORE formal rename/move finishes (115 pickCode is immutable across moves, so temp STRM plays seamlessly!)
+    if (params.onVideosReady && groupMap.size > 0) {
+      const readyVideos: Array<{ fid: string; pickCode: string; finalName: string; seasonDir?: string }> = [];
+      for (const grp of groupMap.values()) {
+        const seasonSeg = grp.targetSegments.find((s) => /^Season\s+\d+$/i.test(s));
+        for (const item of grp.items) {
+          if (item.isVideo && item.file.pickCode) {
+            readyVideos.push({
+              fid: item.file.fid,
+              pickCode: item.file.pickCode,
+              finalName: item.finalName,
+              seasonDir: seasonSeg,
+            });
+          }
+        }
+      }
+      if (readyVideos.length > 0) {
+        try {
+          await params.onVideosReady({
+            showDirName,
+            archivePath: formalArchivePath,
+            videos: readyVideos,
+          });
+        } catch {
+          // Non-fatal: continue formal archiving
+        }
+      }
+    }
 
     for (const grp of groupMap.values()) {
       const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
@@ -2080,7 +2127,11 @@ export async function receiveAndArchive115Real(params: {
       }
 
       // 7. Automatically write .strm files + manifest entries pointing to CloudSub 302 accelerator
+      for (const { file: f, isVideo } of grp.items) {
+        if (isVideo && f.fid) archivedFids.push(f.fid);
+      }
       if (params.strmConfig?.enable) {
+        const rootResolved = path.resolve(params.strmConfig.dir);
         for (const { file: f, finalName, isVideo } of grp.items) {
           if (!isVideo || !f.pickCode) continue;
           const wr = writeStrmFile({
@@ -2094,6 +2145,9 @@ export async function receiveAndArchive115Real(params: {
           if (wr.ok) {
             strmGenerated += 1;
             if (wr.strmPath) {
+              if (wr.strmPath.startsWith(rootResolved + path.sep)) {
+                formalStrmRelPaths.push(path.relative(rootResolved, wr.strmPath).split(path.sep).join('/'));
+              }
               recordStrmManifestEntry({
                 strmRoot: params.strmConfig.dir,
                 strmPath: wr.strmPath,
@@ -2190,6 +2244,9 @@ export async function receiveAndArchive115Real(params: {
       routedOtherCount,
       discoveredSeries,
       finalCid: lastDestCid,
+      archivePath: formalArchivePath,
+      archivedFids,
+      formalStrmRelPaths,
       msg: `115 真实转存完成：解包并批量归档 ${archivedVideoCount} 个视频（规范改名 ${renamedFiles.length} 个）至「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}`,
     };
   } finally {
@@ -5199,6 +5256,7 @@ const embyAuthBackoff = {
 export async function triggerEmbyRefreshReal(params: {
   embyUrl: string;
   apiKey: string;
+  paths?: string[];
 }): Promise<{ ok: boolean; skipped?: boolean; msg: string }> {
   const base = (params.embyUrl || '').trim().replace(/\/+$/, '');
   const key = (params.apiKey || '').trim();
@@ -5218,6 +5276,26 @@ export async function triggerEmbyRefreshReal(params: {
   }
 
   try {
+    // Optional fast targeted path notification (Emby Library/Media/Updated) before full incremental scan
+    const targetPaths = (params.paths || []).map((p) => String(p || '').trim()).filter(Boolean);
+    if (targetPaths.length > 0) {
+      try {
+        await fetch(`${base}/emby/Library/Media/Updated?api_key=${encodeURIComponent(key)}`, {
+          method: 'POST',
+          headers: {
+            'User-Agent': UA_WEB,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            Updates: targetPaths.map((p) => ({ Path: p, UpdateType: 'Modified' })),
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+      } catch {
+        // Fallback to standard Library/Refresh below
+      }
+    }
+
     const res = await fetch(`${base}/emby/Library/Refresh?api_key=${encodeURIComponent(key)}`, {
       method: 'POST',
       headers: { 'User-Agent': UA_WEB },
@@ -5225,7 +5303,10 @@ export async function triggerEmbyRefreshReal(params: {
     });
     if (res.ok || res.status === 204) {
       if (embyAuthBackoff.keySig === keySig) embyAuthBackoff.until = 0;
-      return { ok: true, msg: '已向 Emby 发送全库增量刷新指令' };
+      return {
+        ok: true,
+        msg: targetPaths.length > 0 ? '已向 Emby 发送定向路径更新与增量刷新指令' : '已向 Emby 发送全库增量刷新指令',
+      };
     }
     if (res.status === 401) {
       embyAuthBackoff.keySig = keySig;

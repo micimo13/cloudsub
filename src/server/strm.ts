@@ -319,9 +319,10 @@ function resolveSafeSubtitlePath(strmRoot: string, relativeSegments: string[], s
   return targetPath;
 }
 
-function listLocalStrmRelPaths(strmRoot: string): string[] {
+function listLocalStrmRelPaths(strmRoot: string, skipTopDirs: string[] = ['_temp']): string[] {
   const root = getStrmRootResolved(strmRoot);
   if (!fs.existsSync(root)) return [];
+  const skipSet = new Set(skipTopDirs.map((s) => s.toLowerCase()));
   const results: string[] = [];
   const walk = (dir: string, depth: number) => {
     if (depth > 8) return;
@@ -332,6 +333,9 @@ function listLocalStrmRelPaths(strmRoot: string): string[] {
       return;
     }
     for (const ent of entries) {
+      if (depth === 0 && ent.isDirectory() && skipSet.has(ent.name.toLowerCase())) {
+        continue;
+      }
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         walk(full, depth + 1);
@@ -367,9 +371,112 @@ function pruneEmptyLocalDirs(dir: string, root: string, depth = 0): void {
   }
 }
 
-export function countStrmFiles(strmRoot: string): number {
+export function deleteLocalStrmRelPaths(strmRoot: string, relPaths: string[]): number {
+  const rootResolved = getStrmRootResolved(strmRoot);
+  let removed = 0;
+  for (const rel of relPaths) {
+    const cleanRel = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('..')) continue;
+    const full = path.resolve(rootResolved, cleanRel);
+    if (!full.startsWith(rootResolved + path.sep)) continue;
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        fs.unlinkSync(full);
+        removed += 1;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (removed > 0) {
+    pruneEmptyLocalDirs(rootResolved, rootResolved);
+  }
+  return removed;
+}
+
+export function cleanupTempStrmSubdir(params: {
+  strmRoot: string;
+  tempSubdir: string;
+  targetDirRel?: string;
+  targetFileRels?: string[];
+}): { removedFiles: number } {
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  const safeSub = sanitizeFsSegment(params.tempSubdir || '_temp');
+  const tempRoot = path.resolve(rootResolved, safeSub);
+  if (!tempRoot.startsWith(rootResolved + path.sep)) {
+    return { removedFiles: 0 };
+  }
+  let removedFiles = 0;
+
+  if (Array.isArray(params.targetFileRels) && params.targetFileRels.length > 0) {
+    for (const rel of params.targetFileRels) {
+      const cleanRel = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!cleanRel || cleanRel.includes('..')) continue;
+      const full = path.resolve(rootResolved, cleanRel);
+      if (!full.startsWith(tempRoot + path.sep)) continue;
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          fs.unlinkSync(full);
+          removedFiles += 1;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (params.targetDirRel) {
+    const cleanDir = String(params.targetDirRel).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (cleanDir && !cleanDir.includes('..')) {
+      const fullDir = path.resolve(rootResolved, cleanDir);
+      if (fullDir.startsWith(tempRoot + path.sep) && fs.existsSync(fullDir)) {
+        const removeTree = (d: string, depth: number) => {
+          if (depth > 6) return;
+          let ents: fs.Dirent[];
+          try {
+            ents = fs.readdirSync(d, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const ent of ents) {
+            const p = path.join(d, ent.name);
+            if (ent.isDirectory()) {
+              removeTree(p, depth + 1);
+              try {
+                fs.rmdirSync(p);
+              } catch {
+                // ignore
+              }
+            } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.strm')) {
+              try {
+                fs.unlinkSync(p);
+                removedFiles += 1;
+              } catch {
+                // ignore
+              }
+            }
+          }
+        };
+        removeTree(fullDir, 0);
+        try {
+          if (fs.readdirSync(fullDir).length === 0) fs.rmdirSync(fullDir);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  if (fs.existsSync(tempRoot)) {
+    pruneEmptyLocalDirs(tempRoot, tempRoot);
+  }
+  return { removedFiles };
+}
+
+export function countStrmFiles(strmRoot: string, skipTopDirs: string[] = ['_temp']): number {
   const rootResolved = path.resolve(strmRoot || path.resolve(process.cwd(), 'data', 'strm'));
   if (!fs.existsSync(rootResolved)) return 0;
+  const skipSet = new Set(skipTopDirs.map((s) => s.toLowerCase()));
   let total = 0;
   const walk = (dir: string, depth: number) => {
     if (depth > 8) return;
@@ -380,6 +487,9 @@ export function countStrmFiles(strmRoot: string): number {
       return;
     }
     for (const ent of entries) {
+      if (depth === 0 && ent.isDirectory() && skipSet.has(ent.name.toLowerCase())) {
+        continue;
+      }
       if (ent.isDirectory()) {
         walk(path.join(dir, ent.name), depth + 1);
       } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.strm')) {
@@ -958,6 +1068,7 @@ export async function sync115LibraryToStrmReal(params: {
   pruneOrphans?: boolean;
   syncSubtitles?: boolean;
   deleteCloudOnMissing?: boolean;
+  skipTopDirs?: string[];
 }): Promise<{
   ok: boolean;
   scannedDirs: number;
@@ -1185,7 +1296,7 @@ export async function sync115LibraryToStrmReal(params: {
 
   // Step D: Prune orphan local .strm files whose cloud counterpart no longer exists
   if (pruneOrphans) {
-    const localRels = listLocalStrmRelPaths(rootResolved);
+    const localRels = listLocalStrmRelPaths(rootResolved, params.skipTopDirs || ['_temp']);
     for (const rel of localRels) {
       if (!activeRelSet.has(rel)) {
         const full = path.resolve(rootResolved, rel);

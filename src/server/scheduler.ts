@@ -11,6 +11,7 @@ let lastCheckinAttemptAt = 0;
 let lastAiReviewAt = 0;
 let lastDailyAttemptAt = 0;
 let lastStrmSyncAt = 0;
+let lastInstantCleanupAt = 0;
 
 function getShanghaiNow(): { ymd: string; hm: string } {
   try {
@@ -213,6 +214,22 @@ export async function runScheduledTick(): Promise<void> {
         job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
       }
       store.persist();
+    }
+
+    // 8. Periodic Instant Temp STRM Expiration Cleanup (every 15 minutes)
+    if (store.cfg.instant_enable && now - lastInstantCleanupAt >= 900) {
+      lastInstantCleanupAt = now;
+      const cleanRes = await store.cleanupExpiredInstantTempReal();
+      const job = store.jobs.find((j) => j.key === 'instant_cleanup');
+      if (job) {
+        job.enabled = Boolean(store.cfg.instant_enable);
+        job.last_run_at = now;
+        job.last_status = cleanRes.ok ? 'ok' : 'warn';
+        job.last_summary = cleanRes.msg;
+      }
+      if (cleanRes.cleanedTasks > 0) {
+        store.persist();
+      }
     }
   } catch (err) {
     store.addLog('WARN', '后台调度器', `定时任务执行异常：${(err as Error).message}`);

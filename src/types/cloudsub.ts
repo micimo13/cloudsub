@@ -250,6 +250,36 @@ export interface ArchiveLedgerEntry {
   ts: number;
 }
 
+export interface InstantIngestTask {
+  id: number;
+  query: string;
+  source: 'emby_search' | 'api' | 'ui';
+  tmdb_id?: number;
+  media_type?: MediaType;
+  title: string;
+  year: string;
+  poster: string;
+  status: 'searching' | 'temp_ready' | 'archived' | 'rejected' | 'failed';
+  stage_msg: string;
+  cloud?: CloudKind;
+  share_url?: string;
+  share_note?: string;
+  score?: number;
+  temp_dir_rel?: string;
+  temp_strm_paths?: string[];
+  formal_strm_paths?: string[];
+  archived_fids?: string[];
+  formal_archive_path?: string;
+  file_count: number;
+  sub_id?: number;
+  sub_created?: boolean;
+  expires_at: number;
+  archived_at?: number;
+  cleaned_at?: number;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface CategoryDirConfig {
   movie: string;
   tv: string;
@@ -291,6 +321,11 @@ export interface SafeConfig {
     wsConnections: number;
     lastError: string;
   };
+  instant_enable: boolean;
+  instant_search_prefix: string;
+  instant_temp_subdir: string;
+  instant_temp_ttl_hours: number;
+  instant_auto_subscribe: boolean;
   strm_enable: boolean;
   strm_dir: string;
   strm_base_url: string;
