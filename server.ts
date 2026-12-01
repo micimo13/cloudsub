@@ -1265,6 +1265,10 @@ async function startServer() {
       job.last_status = anyWarn ? 'warn' : 'ok';
       job.last_summary = parts.length > 0 ? parts.join('；') : '未登录 115 或阿里云盘，跳过清理';
       store.addLog(anyWarn ? 'WARN' : 'INFO', `定时任务:${job.name}`, job.last_summary);
+    } else if (key === 'staging_auto') {
+      const stgRes = await store.archiveStaging115(false, { auto: false });
+      job.last_status = stgRes.ok ? 'ok' : 'warn';
+      job.last_summary = stgRes.msg;
     } else if (key === 'checkin_115') {
       const ck = await store.checkin115Now();
       job.last_status = ck.ok ? 'ok' : 'warn';
@@ -1433,6 +1437,29 @@ async function startServer() {
 
   app.post('/api/staging/merge_dupes', async (_req, res) => {
     const result = await store.merge115DuplicateFolders();
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/library/rectify/scan', async (req, res) => {
+    const rawRoots = Array.isArray(req.body?.targetRoots) ? req.body.targetRoots : [];
+    const targetRoots = rawRoots
+      .filter((r: unknown) => r && typeof r === 'object')
+      .map((r: { cid?: unknown; path?: unknown }) => ({
+        cid: String(r.cid || '').trim(),
+        path: String(r.path || '/').trim() || '/',
+      }))
+      .filter((r: { cid: string }) => Boolean(r.cid))
+      .slice(0, 20);
+    const result = await store.scanLibraryRectify115(targetRoots.length > 0 ? targetRoots : undefined);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/library/rectify/apply', async (req, res) => {
+    const scanId = String(req.body?.scanId || '').trim();
+    const itemIds = Array.isArray(req.body?.itemIds)
+      ? req.body.itemIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+      : [];
+    const result = await store.applyLibraryRectify115(scanId, itemIds);
     res.status(result.ok ? 200 : 400).json(result);
   });
 

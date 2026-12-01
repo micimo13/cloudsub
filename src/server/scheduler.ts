@@ -1,10 +1,11 @@
-import { clean115EmptyDirsReal } from './drivers.ts';
+import { clean115EmptyDirsReal, hasActive115Receive } from './drivers.ts';
 import { store } from './store.ts';
 
 let runningTick = false;
 let lastPollAllAt = 0;
 let lastEmbySyncAt = 0;
 let lastCleanEmptyAt = 0;
+let lastStagingAutoAt = 0;
 let lastSkipWatchAt = 0;
 let lastCheckinAttemptAt = 0;
 let lastAiReviewAt = 0;
@@ -98,6 +99,28 @@ export async function runScheduledTick(): Promise<void> {
     if (now - lastSkipWatchAt >= skipWatchInterval) {
       lastSkipWatchAt = now;
       store.runSkipWatchReal();
+    }
+
+    // 2c. Periodic 115 Staging Auto-Organizer (automatically picks up manually dropped files & async large packs)
+    const stagingCid = String(store.cfg.cdir_cid || '').trim();
+    const libRootCid = String(store.cfg.library_root_cid || '').trim();
+    if (
+      store.secrets.cookie115.trim() &&
+      stagingCid &&
+      stagingCid !== '0' &&
+      stagingCid !== libRootCid &&
+      !hasActive115Receive() &&
+      now - lastStagingAutoAt >= 600
+    ) {
+      lastStagingAutoAt = now;
+      const stgRes = await store.archiveStaging115(false, { auto: true });
+      const job = store.jobs.find((j) => j.key === 'staging_auto');
+      if (job) {
+        job.last_run_at = now;
+        job.last_status = stgRes.ok ? 'ok' : 'warn';
+        job.last_summary = stgRes.msg;
+      }
+      store.persist();
     }
 
     // 3. Periodic 115 Empty Directory, 115 Expired Staging & Aliyun Expired Temp Cleanup

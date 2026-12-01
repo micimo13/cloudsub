@@ -385,10 +385,10 @@ export function classifyMediaCategory(params: {
       ? params.categoryOverride
       : hasDoc
         ? '纪录片'
-        : hasAnime
-          ? '动漫'
-          : params.mediaType === 'movie'
-            ? '电影'
+        : params.mediaType === 'movie'
+          ? '电影'
+          : hasAnime
+            ? '动漫'
             : '剧集';
 
   if (chosenCategory === '纪录片') {
@@ -414,6 +414,13 @@ export function classifyMediaCategory(params: {
   }
 
   if (chosenCategory === '电影') {
+    if (hasAnime) {
+      return {
+        category: '电影',
+        categoryFolder: dirs.movie || '电影',
+        subCategory: '动画电影',
+      };
+    }
     const subMap: Record<MediaRegion, string> = {
       华语: '华语电影',
       欧美: '欧美电影',
@@ -787,6 +794,7 @@ export function evaluateMatchAndNaming(params: {
   const isAnimeSub = category === '动漫';
   const isLiveActionTvSub = category === '剧集';
   const isMovieSub = category === '电影';
+  const isAnimatedMovieSub = isMovieSub && subCategory === '动画电影';
   const subMetaText = `${subTitle} ${alias} ${overview}`;
   const subAllowsShortDrama = SHORT_DRAMA_HINT_RE.test(subMetaText);
 
@@ -800,9 +808,11 @@ export function evaluateMatchAndNaming(params: {
 
   if (noteHasShortDrama && !subAllowsShortDrama) {
     formatConflict = '候选为短剧/微短剧/动态漫，与正片订阅不符';
-  } else if (isAnimeSub && noteHasLiveAction && !noteHasAnime) {
-    formatConflict = '订阅为动漫，候选标注为真人剧/电视剧';
-  } else if ((isLiveActionTvSub || isMovieSub) && noteHasAnime && !noteHasLiveAction) {
+  } else if ((isAnimeSub || isAnimatedMovieSub) && noteHasLiveAction && !noteHasAnime) {
+    formatConflict = isAnimatedMovieSub
+      ? '订阅为动画电影，候选标注为真人剧/电视剧'
+      : '订阅为动漫，候选标注为真人剧/电视剧';
+  } else if ((isLiveActionTvSub || (isMovieSub && !isAnimatedMovieSub)) && noteHasAnime && !noteHasLiveAction) {
     formatConflict = '订阅为真人剧集/电影，候选标注为动漫/动画版';
   } else if ((isAnimeSub || isLiveActionTvSub || isMovieSub) && noteHasLiveAction && noteHasAnime) {
     formatSuspicious = '候选同时包含动漫与真人剧字样（疑似混包），需人工确认';
@@ -1281,6 +1291,7 @@ export interface ShareOwnershipSubRef {
   status: SubStatus;
   mediaType: MediaType;
   category?: MediaCategory;
+  subCategory?: string;
   hasCrossFormatCounterpart?: boolean;
   counterpartYear?: string;
 }
@@ -1309,7 +1320,7 @@ export interface ShareOwnershipAnalysis {
   }>;
 }
 
-function hasShareEntryFormatOrYearConflict(
+export function hasShareEntryFormatOrYearConflict(
   sampleText: string,
   sub: ShareOwnershipSubRef
 ): boolean {
@@ -1335,6 +1346,8 @@ function hasShareEntryFormatOrYearConflict(
     }
   }
 
+  const isAnimatedMovie = sub.category === '电影' && sub.subCategory === '动画电影';
+
   if (sub.category === '动漫') {
     if (hasLiveAction && !hasAnime) return true;
     const subY = parseInt(sub.year || '', 10);
@@ -1343,7 +1356,11 @@ function hasShareEntryFormatOrYearConflict(
       if (entY < subY || entY - subY >= 2) return true;
     }
   } else if (sub.category === '剧集' || sub.category === '电影') {
-    if (hasAnime && !hasLiveAction) return true;
+    if (isAnimatedMovie) {
+      if (hasLiveAction && !hasAnime) return true;
+    } else if (hasAnime && !hasLiveAction) {
+      return true;
+    }
     const subY = parseInt(sub.year || '', 10);
     const entY = entYearStr ? parseInt(entYearStr, 10) : NaN;
     if (Number.isFinite(subY) && Number.isFinite(entY) && !hasMultiSeason) {
@@ -1365,8 +1382,11 @@ function scoreOtherSubForEntry(
   }
   const hasLiveAction = LIVE_ACTION_RESOURCE_HINT_RE.test(sampleText);
   const hasAnime = ANIME_TEXT_HINT_RE.test(sampleText);
-  if (sub.category === '动漫' && hasAnime && !hasLiveAction) sim += 0.14;
-  if ((sub.category === '剧集' || sub.category === '电影') && hasLiveAction && !hasAnime) sim += 0.14;
+  const isAnimatedMovie = sub.category === '电影' && sub.subCategory === '动画电影';
+  if ((sub.category === '动漫' || isAnimatedMovie) && hasAnime && !hasLiveAction) sim += 0.14;
+  if ((sub.category === '剧集' || (sub.category === '电影' && !isAnimatedMovie)) && hasLiveAction && !hasAnime) {
+    sim += 0.14;
+  }
   const ym = sampleText.match(/\b(19\d{2}|20\d{2})\b/);
   if (ym && sub.year && ym[1] === sub.year) sim += 0.1;
   return Math.min(1.2, sim);

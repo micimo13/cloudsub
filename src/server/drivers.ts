@@ -3,6 +3,8 @@ import type {
   CloudDirItem,
   DiscoveredSeriesCandidate,
   LibraryItem,
+  LibraryRectifyItem,
+  LibraryRectifyTargetRoot,
   MediaCategory,
   MediaRegion,
   MediaType,
@@ -16,10 +18,13 @@ import {
   classifyMediaCategory,
   cleanTitleForDiscovery,
   computeQualityRank,
+  computeTitleSimilarityFast,
   evaluateMatchAndNaming,
   extractReleaseTags,
+  hasShareEntryFormatOrYearConflict,
   inferSmartRegion,
   normalizeText,
+  type ShareOwnershipSubRef,
 } from './matcher.ts';
 import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
 
@@ -31,6 +36,32 @@ const UA_WEB =
 
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i;
 const SUBTITLE_EXT_RE = /\.(ass|srt|ssa|sub|sup|vtt)$/i;
+const SCRAPED_JUNK_FILE_RE =
+  /\.(nfo|jpg|jpeg|png|webp|bmp|gif|tbn|svg|txt|url|html|htm|md|xml|sfv|md5|sha1|par2|bif|trickplay|edl|db|ini|lnk|torrent|nzb)$/i;
+const SCRAPED_JUNK_EXACT_RE =
+  /^(poster|fanart|backdrop|banner|clearlogo|clearart|logo|thumb|landscape|disc|discart|keyart|folder|movie|tvshow|season\d+-poster|season-all-poster|season-specials-poster|thumbs\.db|desktop\.ini|\.ds_store)$/i;
+const SCRAPED_JUNK_DIR_RE =
+  /^(extrafanart|extrathumbs|actors|\.actors|trailers|featurettes|behind the scenes|deleted scenes|interviews|shorts|samples|sample|metadata|@eaDir|\.trickplay|backdrops|theme-music)$/i;
+const CS_RX_FOLDER_RE = /^_cs_rx_(\d{13})_[a-z0-9]{4,}$/i;
+
+export function isScrapedJunkFile(name: string): boolean {
+  const n = String(name || '').trim();
+  if (!n || VIDEO_EXT_RE.test(n) || SUBTITLE_EXT_RE.test(n)) return false;
+  if (SCRAPED_JUNK_FILE_RE.test(n)) return true;
+  const stem = n.replace(/\.[^.]+$/, '');
+  return SCRAPED_JUNK_EXACT_RE.test(n) || SCRAPED_JUNK_EXACT_RE.test(stem);
+}
+
+export function isScrapedJunkDir(name: string): boolean {
+  const n = String(name || '').trim();
+  return Boolean(n && SCRAPED_JUNK_DIR_RE.test(n));
+}
+
+let active115ReceiveCount = 0;
+
+export function hasActive115Receive(): boolean {
+  return active115ReceiveCount > 0;
+}
 
 const TMDB_GENRE_MAP: Record<number, string> = {
   12: '冒险',
@@ -1325,6 +1356,7 @@ export async function receiveAndArchive115Real(params: {
   renamedFiles: Array<{ oldName: string; newName: string }>;
   strmGenerated: number;
   upgradedCleaned?: number;
+  junkCleaned?: number;
   excludedCount?: number;
   routedOtherCount?: number;
   discoveredSeries?: DiscoveredSeriesCandidate[];
@@ -1337,515 +1369,586 @@ export async function receiveAndArchive115Real(params: {
   }
   const pw = params.sharePw?.trim() || parsed.pw || '';
 
-  // 1. Before snapshot
-  const beforeRes = await list115AllFilesReal(params.cookie, params.stagingCid, 400);
-  if (!beforeRes.ok) {
-    return {
-      ok: false,
-      receivedCount: 0,
-      renamedFiles: [],
-      strmGenerated: 0,
-      msg: `读取 115 暂存目录失败：${beforeRes.error}`,
-    };
-  }
-  const beforeFids = new Set(beforeRes.items.map((x) => x.fid));
+  active115ReceiveCount += 1;
+  try {
+    // 1. Create an isolated temp subfolder under stagingCid so 115 never blocks re-receiving
+    //    previously transferred shares ("你已经转存过该文件") and cleanup stays 100% isolated.
+    let rxCid = '';
+    let receiveTargetCid = params.stagingCid;
+    let beforeFids: Set<string> | null = null;
 
-  // 2. Receive share into stagingCid (guarded by global 115 rate limiter)
-  const recvReq = await p115FetchJsonGuarded<{
-    state?: boolean;
-    error?: string;
-    errno?: number;
-  }>('https://webapi.115.com/share/receive', {
-    method: 'POST',
-    headers: {
-      Cookie: params.cookie,
-      'User-Agent': UA_115,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Referer: 'https://115.com/',
-    },
-    body: new URLSearchParams({
-      share_code: parsed.code,
-      receive_code: pw,
-      cid: String(params.stagingCid),
-    }),
-    signal: AbortSignal.timeout(45000),
-  });
-
-  if (!recvReq.ok || !recvReq.json?.state) {
-    return {
-      ok: false,
-      receivedCount: 0,
-      renamedFiles: [],
-      strmGenerated: 0,
-      msg: `115 转存失败：${!recvReq.ok ? recvReq.error : recvReq.json?.error || `errno=${recvReq.json?.errno ?? 'unknown'}`}`,
-    };
-  }
-
-  // 3. Wait for newly received files/folders (max 12s)
-  let landed: P115FileEntry[] = [];
-  for (let i = 0; i < 6; i++) {
-    await sleep(2000);
-    const afterRes = await list115AllFilesReal(params.cookie, params.stagingCid, 400);
-    if (!afterRes.ok) {
-      if (afterRes.rateLimited) {
+    const rxFolderName = `_cs_rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const rxMk = await mkdir115Real(params.cookie, params.stagingCid, rxFolderName);
+    if (rxMk.ok && rxMk.cid) {
+      rxCid = rxMk.cid;
+      receiveTargetCid = rxMk.cid;
+    } else {
+      // Fallback: receive directly into stagingCid with before-snapshot diff
+      const beforeRes = await list115AllFilesReal(params.cookie, params.stagingCid, 400);
+      if (!beforeRes.ok) {
         return {
           ok: false,
           receivedCount: 0,
           renamedFiles: [],
           strmGenerated: 0,
-          msg: afterRes.error || '115 触发频率保护，已暂停',
+          msg: `读取 115 暂存目录失败：${beforeRes.error}`,
         };
       }
-      continue;
+      beforeFids = new Set(beforeRes.items.map((x) => x.fid));
     }
-    landed = afterRes.items.filter((x) => !beforeFids.has(x.fid));
-    if (landed.length > 0) break;
-  }
 
-  if (landed.length === 0) {
-    return {
-      ok: true,
-      receivedCount: 0,
-      renamedFiles: [],
-      strmGenerated: 0,
-      msg: '115 已接受转存请求（大包异步落盘中，可稍后通过「一键归档存量」整理）',
-    };
-  }
+    // 2. Receive share into receiveTargetCid (guarded by global 115 rate limiter)
+    const recvReq = await p115FetchJsonGuarded<{
+      state?: boolean;
+      error?: string;
+      errno?: number;
+    }>('https://webapi.115.com/share/receive', {
+      method: 'POST',
+      headers: {
+        Cookie: params.cookie,
+        'User-Agent': UA_115,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: 'https://115.com/',
+      },
+      body: new URLSearchParams({
+        share_code: parsed.code,
+        receive_code: pw,
+        cid: String(receiveTargetCid),
+      }),
+      signal: AbortSignal.timeout(45000),
+    });
 
-  // 4. Recursively unpack nested season/wrapper folders (videos + companion subtitles)
-  interface UnpackedFile {
-    file: P115FileEntry;
-    parentHint: string;
-    relFolders: string[];
-    parentCid: string;
-  }
-  const videosToProcess: UnpackedFile[] = [];
-  const subtitlesToProcess: UnpackedFile[] = [];
-  const foldersToClean: string[] = [];
-  let rateLimitAborted = '';
-
-  const collectMedia = async (
-    items: P115FileEntry[],
-    parentCid: string,
-    relFolders: string[],
-    depth: number
-  ) => {
-    for (const item of items) {
-      if (rateLimitAborted || videosToProcess.length >= 160) break;
-      if (item.isDir) {
-        if (depth >= 4) continue;
-        const inner = await list115AllFilesReal(params.cookie, item.fid, 400);
-        if (inner.rateLimited) {
-          rateLimitAborted = inner.error || '115 触发频率保护';
-          return;
-        }
-        if (inner.ok) {
-          await collectMedia(inner.items, item.fid, [...relFolders, item.name], depth + 1);
-        }
-        foldersToClean.push(item.fid);
-      } else if (VIDEO_EXT_RE.test(item.name)) {
-        videosToProcess.push({
-          file: item,
-          parentHint: relFolders.join(' '),
-          relFolders,
-          parentCid,
-        });
-      } else if (SUBTITLE_EXT_RE.test(item.name)) {
-        subtitlesToProcess.push({
-          file: item,
-          parentHint: relFolders.join(' '),
-          relFolders,
-          parentCid,
-        });
+    if (!recvReq.ok || !recvReq.json?.state) {
+      if (rxCid) {
+        await delete115Real(params.cookie, [rxCid]);
       }
-    }
-  };
-
-  await collectMedia(landed, params.stagingCid, [], 0);
-  if (rateLimitAborted && videosToProcess.length === 0) {
-    return {
-      ok: false,
-      receivedCount: 0,
-      renamedFiles: [],
-      strmGenerated: 0,
-      msg: rateLimitAborted,
-    };
-  }
-
-  if (videosToProcess.length === 0) {
-    return {
-      ok: true,
-      receivedCount: landed.length,
-      renamedFiles: [],
-      strmGenerated: 0,
-      msg: `115 转存完成，暂存目录中未检出视频文件（已保留 ${landed.length} 项在暂存目录）`,
-    };
-  }
-
-  const cls = classifyMediaCategory({
-    mediaType: params.mediaType,
-    genres: params.genres,
-    region: params.region,
-    categoryDirs: params.categoryDirs,
-    categoryOverride: params.categoryOverride,
-    title: params.title,
-    alias: params.alias,
-    overview: params.overview,
-  });
-
-  // 4.5 Multi-show & format-conflict share ownership filtering: exclude unsubscribed unrelated shows
-  // or anime/live-action conflicts, route other active subscriptions, and hold companion series for confirmation.
-  const ownership = analyzeShareVideoOwnership({
-    entries: videosToProcess.map((v) => ({
-      id: v.file.fid,
-      relFolders: v.relFolders,
-      fileName: v.file.name,
-    })),
-    targetSub: {
-      id: params.sourceSubId || 0,
-      title: params.title,
-      alias: params.alias,
-      year: params.year,
-      status: 'active',
-      mediaType: params.mediaType,
-      category: cls.category,
-      hasCrossFormatCounterpart: params.hasCrossFormatCounterpart,
-      counterpartYear: params.counterpartYear,
-    },
-    allSubs: (params.allSubs || []).map((s) => ({
-      id: s.id,
-      title: s.official || s.title,
-      alias: s.alias,
-      year: s.year,
-      status: s.status,
-      mediaType: s.media_type,
-      category: classifyMediaCategory({
-        mediaType: s.media_type,
-        genres: s.genres,
-        region: s.region,
-        categoryOverride: s.category_override,
-        title: s.official || s.title,
-        alias: s.alias,
-        overview: s.overview,
-      }).category,
-    })),
-    customReplaceRules: params.customReplaceRules,
-  });
-
-  const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => ({
-    rawFolderName: g.rawFolderName,
-    cleanedTitle: g.cleanedTitle,
-    mediaTypeGuess: g.mediaTypeGuess,
-    fileCount: g.fileCount,
-    relationReason: g.relationReason,
-    sourceSubId: params.sourceSubId || 0,
-    sourceSubTitle: params.title,
-    cloud: '115',
-    shareUrl: params.shareUrl,
-    sharePw: pw,
-    fromStaging: true,
-  }));
-
-  // 5 & 6. Group kept/routed videos (+ companion subtitles) by target season path, then batch rename + move
-  const catRootName = cls.categoryFolder;
-  const showDirName = `${params.title}${params.year ? ` (${params.year})` : ''}${params.tmdbId ? ` {tmdb-${params.tmdbId}}` : ''}`;
-
-  interface PlannedItem {
-    file: P115FileEntry;
-    finalName: string;
-    isVideo: boolean;
-  }
-  interface PlannedGroup {
-    targetSegments: string[];
-    parentCid: string;
-    mediaType: MediaType;
-    items: PlannedItem[];
-  }
-  const groupMap = new Map<string, PlannedGroup>();
-
-  interface VideoPlanRef {
-    parentCid: string;
-    origStem: string;
-    epKey: string | null;
-    finalStem: string;
-    groupKey: string;
-  }
-  const videoRefs: VideoPlanRef[] = [];
-  const excludedVideoFids: string[] = [];
-  const excludedParentCids = new Set<string>();
-  let archivedVideoCount = 0;
-  let routedOtherCount = 0;
-
-  for (const { file: f, parentHint, parentCid } of videosToProcess) {
-    const decision = ownership.decisions.get(f.fid) || { action: 'keep_target' as const };
-    if (decision.action === 'discover_companion') {
-      // Keep companion/theatrical folder intact in staging until user confirms subscription
-      continue;
-    }
-    if (decision.action === 'exclude_unrelated') {
-      excludedVideoFids.push(f.fid);
-      excludedParentCids.add(parentCid);
-      continue;
-    }
-
-    const routedSub =
-      decision.action === 'route_other_sub'
-        ? (params.allSubs || []).find((s) => s.id === decision.matchedSubId)
-        : undefined;
-
-    const effTitle = routedSub ? routedSub.official || routedSub.title : params.title;
-    const effYear = routedSub ? routedSub.year : params.year;
-    const effTmdbId = routedSub ? routedSub.tmdb_id : params.tmdbId;
-    const effMediaType: MediaType = routedSub ? routedSub.media_type : params.mediaType;
-    const effGenres = routedSub ? routedSub.genres : params.genres;
-    const effRegion = routedSub ? routedSub.region : params.region;
-    const effCatOverride = routedSub ? routedSub.category_override : params.categoryOverride;
-    const effAlias = routedSub ? routedSub.alias : params.alias;
-    const effOverview = routedSub ? routedSub.overview : params.overview;
-    const effSeasonMap = routedSub ? routedSub.season_map : params.seasonMap;
-
-    const effCls = routedSub
-      ? classifyMediaCategory({
-          mediaType: effMediaType,
-          genres: effGenres,
-          region: effRegion,
-          categoryDirs: params.categoryDirs,
-          categoryOverride: effCatOverride,
-          title: effTitle,
-          alias: effAlias,
-          overview: effOverview,
-        })
-      : cls;
-    const effShowDir = `${effTitle}${effYear ? ` (${effYear})` : ''}${effTmdbId ? ` {tmdb-${effTmdbId}}` : ''}`;
-
-    const ext = f.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
-    const hasOwnSeason = /\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+/i.test(
-      f.name
-    );
-    const evalNote = !hasOwnSeason && parentHint ? `${parentHint} ${f.name}` : f.name;
-
-    const evaluated = evaluateMatchAndNaming({
-      subTitle: effTitle,
-      subYear: effYear,
-      tmdbId: effTmdbId,
-      mediaType: effMediaType,
-      genres: effGenres,
-      region: effRegion,
-      categoryOverride: effCatOverride,
-      alias: effAlias,
-      overview: effOverview,
-      categoryDirs: params.categoryDirs,
-      note: evalNote,
-      fileNameOnly: f.name,
-      seasonMap: effSeasonMap,
-      customReplaceRules: params.customReplaceRules,
-      ext: ext.replace(/^\./, ''),
-    });
-
-    const targetSegments = [effCls.categoryFolder, effCls.subCategory, effShowDir];
-    if (evaluated.season_dir) targetSegments.push(evaluated.season_dir);
-    const key = `${parentCid}::${targetSegments.join('/')}`;
-    let grp = groupMap.get(key);
-    if (!grp) {
-      grp = { targetSegments, parentCid, mediaType: effMediaType, items: [] };
-      groupMap.set(key, grp);
-    }
-    grp.items.push({ file: f, finalName: evaluated.formatted_file, isVideo: true });
-    archivedVideoCount += 1;
-    if (routedSub) routedOtherCount += 1;
-
-    const origStem = f.name.replace(VIDEO_EXT_RE, '').toLowerCase();
-    const finalStem = evaluated.formatted_file.replace(/\.[A-Za-z0-9]{2,5}$/, '');
-    videoRefs.push({
-      parentCid,
-      origStem,
-      epKey: extractEpisodeKeyFromFile(evaluated.formatted_file, effMediaType),
-      finalStem,
-      groupKey: key,
-    });
-  }
-
-  // Move excluded non-subscribed videos (and their sibling subtitles) from this receive to 115 Recycle Bin
-  if (excludedVideoFids.length > 0) {
-    const excludedSubFids = subtitlesToProcess
-      .filter((s) => excludedParentCids.has(s.parentCid) && !videoRefs.some((v) => v.parentCid === s.parentCid))
-      .map((s) => s.file.fid);
-    await delete115Real(params.cookie, [...excludedVideoFids, ...excludedSubFids]);
-  }
-
-  // Pair companion subtitles to sibling videos (by filename stem or SxxExx)
-  let subtitleCount = 0;
-  for (const sub of subtitlesToProcess) {
-    const { stem: subStemRaw, suffix } = extractSubtitleLangAndExt(sub.file.name);
-    const subStem = subStemRaw.toLowerCase();
-    const subEpKey = extractEpisodeKeyFromFile(sub.file.name, params.mediaType);
-    const siblings = videoRefs.filter((v) => v.parentCid === sub.parentCid);
-    const matched =
-      siblings.find((v) => v.origStem === subStem || subStem.startsWith(`${v.origStem}.`)) ||
-      (subEpKey ? siblings.find((v) => v.epKey === subEpKey) : undefined) ||
-      (siblings.length === 1 ? siblings[0] : undefined);
-    if (!matched) continue;
-    const grp = groupMap.get(matched.groupKey);
-    if (!grp) continue;
-    grp.items.push({
-      file: sub.file,
-      finalName: `${matched.finalStem}${suffix}`,
-      isVideo: false,
-    });
-    subtitleCount += 1;
-  }
-
-  const renamedFiles: Array<{ oldName: string; newName: string }> = [];
-  let strmGenerated = 0;
-  let upgradedCleaned = 0;
-  let lastDestCid = params.libraryRootCid;
-
-  for (const grp of groupMap.values()) {
-    const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
-    if (!ensured.ok || !ensured.cid) {
       return {
         ok: false,
-        receivedCount: landed.length,
-        renamedFiles,
-        strmGenerated,
-        msg: `已转存，但创建分类目录失败：${ensured.error}`,
+        receivedCount: 0,
+        renamedFiles: [],
+        strmGenerated: 0,
+        msg: `115 转存失败：${!recvReq.ok ? recvReq.error : recvReq.json?.error || `errno=${recvReq.json?.errno ?? 'unknown'}`}`,
       };
     }
-    lastDestCid = ensured.cid;
 
-    // Batch rename all changed filenames in chunks of 40 (1 API call per 40 items)
-    const toRename = grp.items
-      .filter((x) => x.finalName !== x.file.name)
-      .map((x) => ({ fid: x.file.fid, newName: x.finalName, oldName: x.file.name }));
-    if (toRename.length > 0) {
-      const rn = await batchRename115Real(
-        params.cookie,
-        toRename.map((x) => ({ fid: x.fid, newName: x.newName })),
-        grp.parentCid
-      );
-      if (rn.ok) {
-        for (const x of toRename) {
-          renamedFiles.push({ oldName: x.oldName, newName: x.newName });
+    // 3. Wait for newly received files/folders (max 12s)
+    let landed: P115FileEntry[] = [];
+    for (let i = 0; i < 6; i++) {
+      await sleep(2000);
+      const afterRes = await list115AllFilesReal(params.cookie, receiveTargetCid, 400);
+      if (!afterRes.ok) {
+        if (afterRes.rateLimited) {
+          return {
+            ok: false,
+            receivedCount: 0,
+            renamedFiles: [],
+            strmGenerated: 0,
+            msg: afterRes.error || '115 触发频率保护，已暂停',
+          };
         }
-      } else if (rn.rateLimited) {
+        continue;
+      }
+      landed = beforeFids ? afterRes.items.filter((x) => !beforeFids!.has(x.fid)) : afterRes.items;
+      if (landed.length > 0) break;
+    }
+
+    if (landed.length === 0) {
+      return {
+        ok: true,
+        receivedCount: 0,
+        renamedFiles: [],
+        strmGenerated: 0,
+        msg: '115 已接受转存请求（大包异步落盘中，后台中转自动整理将在落盘后自动接管）',
+      };
+    }
+
+    // 4. Recursively unpack nested season/wrapper folders (videos + companion subtitles + pre-scraped junk)
+    interface UnpackedFile {
+      file: P115FileEntry;
+      parentHint: string;
+      relFolders: string[];
+      parentCid: string;
+    }
+    interface JunkEntry {
+      fid: string;
+      relFolders: string[];
+    }
+    const videosToProcess: UnpackedFile[] = [];
+    const subtitlesToProcess: UnpackedFile[] = [];
+    const junkEntries: JunkEntry[] = [];
+    const foldersToClean: string[] = [];
+    let rateLimitAborted = '';
+    let hitVideoCap = false;
+
+    const collectMedia = async (
+      items: P115FileEntry[],
+      parentCid: string,
+      relFolders: string[],
+      depth: number
+    ) => {
+      for (const item of items) {
+        if (rateLimitAborted) break;
+        if (videosToProcess.length >= 160) {
+          hitVideoCap = true;
+          break;
+        }
+        if (item.isDir) {
+          if (isScrapedJunkDir(item.name)) {
+            junkEntries.push({ fid: item.fid, relFolders });
+            continue;
+          }
+          if (depth >= 4) continue;
+          const inner = await list115AllFilesReal(params.cookie, item.fid, 400);
+          if (inner.rateLimited) {
+            rateLimitAborted = inner.error || '115 触发频率保护';
+            return;
+          }
+          if (inner.ok) {
+            await collectMedia(inner.items, item.fid, [...relFolders, item.name], depth + 1);
+          }
+          foldersToClean.push(item.fid);
+        } else if (VIDEO_EXT_RE.test(item.name)) {
+          videosToProcess.push({
+            file: item,
+            parentHint: relFolders.join(' '),
+            relFolders,
+            parentCid,
+          });
+        } else if (SUBTITLE_EXT_RE.test(item.name)) {
+          subtitlesToProcess.push({
+            file: item,
+            parentHint: relFolders.join(' '),
+            relFolders,
+            parentCid,
+          });
+        } else if (isScrapedJunkFile(item.name)) {
+          junkEntries.push({ fid: item.fid, relFolders });
+        }
+      }
+    };
+
+    await collectMedia(landed, receiveTargetCid, [], 0);
+    if (rateLimitAborted && videosToProcess.length === 0) {
+      return {
+        ok: false,
+        receivedCount: 0,
+        renamedFiles: [],
+        strmGenerated: 0,
+        msg: rateLimitAborted,
+      };
+    }
+
+    if (videosToProcess.length === 0) {
+      return {
+        ok: true,
+        receivedCount: landed.length,
+        renamedFiles: [],
+        strmGenerated: 0,
+        msg: `115 转存完成，暂存目录中未检出视频文件（已保留 ${landed.length} 项在暂存目录）`,
+      };
+    }
+
+    const cls = classifyMediaCategory({
+      mediaType: params.mediaType,
+      genres: params.genres,
+      region: params.region,
+      categoryDirs: params.categoryDirs,
+      categoryOverride: params.categoryOverride,
+      title: params.title,
+      alias: params.alias,
+      overview: params.overview,
+    });
+
+    // 4.5 Multi-show & format-conflict share ownership filtering: exclude unsubscribed unrelated shows
+    // or anime/live-action conflicts, route other active subscriptions, and hold companion series for confirmation.
+    const ownership = analyzeShareVideoOwnership({
+      entries: videosToProcess.map((v) => ({
+        id: v.file.fid,
+        relFolders: v.relFolders,
+        fileName: v.file.name,
+      })),
+      targetSub: {
+        id: params.sourceSubId || 0,
+        title: params.title,
+        alias: params.alias,
+        year: params.year,
+        status: 'active',
+        mediaType: params.mediaType,
+        category: cls.category,
+        subCategory: cls.subCategory,
+        hasCrossFormatCounterpart: params.hasCrossFormatCounterpart,
+        counterpartYear: params.counterpartYear,
+      },
+      allSubs: (params.allSubs || []).map((s) => {
+        const sCls = classifyMediaCategory({
+          mediaType: s.media_type,
+          genres: s.genres,
+          region: s.region,
+          categoryOverride: s.category_override,
+          title: s.official || s.title,
+          alias: s.alias,
+          overview: s.overview,
+        });
+        return {
+          id: s.id,
+          title: s.official || s.title,
+          alias: s.alias,
+          year: s.year,
+          status: s.status,
+          mediaType: s.media_type,
+          category: sCls.category,
+          subCategory: sCls.subCategory,
+        };
+      }),
+      customReplaceRules: params.customReplaceRules,
+    });
+
+    const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => ({
+      rawFolderName: g.rawFolderName,
+      cleanedTitle: g.cleanedTitle,
+      mediaTypeGuess: g.mediaTypeGuess,
+      fileCount: g.fileCount,
+      relationReason: g.relationReason,
+      sourceSubId: params.sourceSubId || 0,
+      sourceSubTitle: params.title,
+      cloud: '115',
+      shareUrl: params.shareUrl,
+      sharePw: pw,
+      fromStaging: true,
+    }));
+
+    // 5 & 6. Group kept/routed videos (+ companion subtitles) by target season path, then batch rename + move
+    const catRootName = cls.categoryFolder;
+    const showDirName = `${params.title}${params.year ? ` (${params.year})` : ''}${params.tmdbId ? ` {tmdb-${params.tmdbId}}` : ''}`;
+
+    interface PlannedItem {
+      file: P115FileEntry;
+      finalName: string;
+      isVideo: boolean;
+    }
+    interface PlannedGroup {
+      targetSegments: string[];
+      parentCid: string;
+      mediaType: MediaType;
+      items: PlannedItem[];
+    }
+    const groupMap = new Map<string, PlannedGroup>();
+
+    interface VideoPlanRef {
+      parentCid: string;
+      origStem: string;
+      epKey: string | null;
+      finalStem: string;
+      groupKey: string;
+    }
+    const videoRefs: VideoPlanRef[] = [];
+    const excludedVideoFids: string[] = [];
+    const excludedParentCids = new Set<string>();
+    let archivedVideoCount = 0;
+    let routedOtherCount = 0;
+
+    for (const { file: f, parentHint, parentCid } of videosToProcess) {
+      const decision = ownership.decisions.get(f.fid) || { action: 'keep_target' as const };
+      if (decision.action === 'discover_companion') {
+        // Keep companion/theatrical folder intact in staging until user confirms subscription
+        continue;
+      }
+      if (decision.action === 'exclude_unrelated') {
+        excludedVideoFids.push(f.fid);
+        excludedParentCids.add(parentCid);
+        continue;
+      }
+
+      const routedSub =
+        decision.action === 'route_other_sub'
+          ? (params.allSubs || []).find((s) => s.id === decision.matchedSubId)
+          : undefined;
+
+      const effTitle = routedSub ? routedSub.official || routedSub.title : params.title;
+      const effYear = routedSub ? routedSub.year : params.year;
+      const effTmdbId = routedSub ? routedSub.tmdb_id : params.tmdbId;
+      const effMediaType: MediaType = routedSub ? routedSub.media_type : params.mediaType;
+      const effGenres = routedSub ? routedSub.genres : params.genres;
+      const effRegion = routedSub ? routedSub.region : params.region;
+      const effCatOverride = routedSub ? routedSub.category_override : params.categoryOverride;
+      const effAlias = routedSub ? routedSub.alias : params.alias;
+      const effOverview = routedSub ? routedSub.overview : params.overview;
+      const effSeasonMap = routedSub ? routedSub.season_map : params.seasonMap;
+
+      const effCls = routedSub
+        ? classifyMediaCategory({
+            mediaType: effMediaType,
+            genres: effGenres,
+            region: effRegion,
+            categoryDirs: params.categoryDirs,
+            categoryOverride: effCatOverride,
+            title: effTitle,
+            alias: effAlias,
+            overview: effOverview,
+          })
+        : cls;
+      const effShowDir = `${effTitle}${effYear ? ` (${effYear})` : ''}${effTmdbId ? ` {tmdb-${effTmdbId}}` : ''}`;
+
+      const ext = f.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+      const hasOwnSeason = /\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+/i.test(
+        f.name
+      );
+      const evalNote = !hasOwnSeason && parentHint ? `${parentHint} ${f.name}` : f.name;
+
+      const evaluated = evaluateMatchAndNaming({
+        subTitle: effTitle,
+        subYear: effYear,
+        tmdbId: effTmdbId,
+        mediaType: effMediaType,
+        genres: effGenres,
+        region: effRegion,
+        categoryOverride: effCatOverride,
+        alias: effAlias,
+        overview: effOverview,
+        categoryDirs: params.categoryDirs,
+        note: evalNote,
+        fileNameOnly: f.name,
+        seasonMap: effSeasonMap,
+        customReplaceRules: params.customReplaceRules,
+        ext: ext.replace(/^\./, ''),
+      });
+
+      const targetSegments = [effCls.categoryFolder, effCls.subCategory, effShowDir];
+      if (evaluated.season_dir) targetSegments.push(evaluated.season_dir);
+      const key = `${parentCid}::${targetSegments.join('/')}`;
+      let grp = groupMap.get(key);
+      if (!grp) {
+        grp = { targetSegments, parentCid, mediaType: effMediaType, items: [] };
+        groupMap.set(key, grp);
+      }
+      grp.items.push({ file: f, finalName: evaluated.formatted_file, isVideo: true });
+      archivedVideoCount += 1;
+      if (routedSub) routedOtherCount += 1;
+
+      const origStem = f.name.replace(VIDEO_EXT_RE, '').toLowerCase();
+      const finalStem = evaluated.formatted_file.replace(/\.[A-Za-z0-9]{2,5}$/, '');
+      videoRefs.push({
+        parentCid,
+        origStem,
+        epKey: extractEpisodeKeyFromFile(evaluated.formatted_file, effMediaType),
+        finalStem,
+        groupKey: key,
+      });
+    }
+
+    // Move excluded non-subscribed videos (and their sibling subtitles) from this receive to 115 Recycle Bin
+    if (excludedVideoFids.length > 0 && (!rxCid || discoveredSeries.length > 0 || hitVideoCap || rateLimitAborted)) {
+      const excludedSubFids = subtitlesToProcess
+        .filter((s) => excludedParentCids.has(s.parentCid) && !videoRefs.some((v) => v.parentCid === s.parentCid))
+        .map((s) => s.file.fid);
+      await delete115Real(params.cookie, [...excludedVideoFids, ...excludedSubFids]);
+    }
+
+    // Pair companion subtitles to sibling videos (by filename stem or SxxExx)
+    let subtitleCount = 0;
+    for (const sub of subtitlesToProcess) {
+      const { stem: subStemRaw, suffix } = extractSubtitleLangAndExt(sub.file.name);
+      const subStem = subStemRaw.toLowerCase();
+      const subEpKey = extractEpisodeKeyFromFile(sub.file.name, params.mediaType);
+      const siblings = videoRefs.filter((v) => v.parentCid === sub.parentCid);
+      const matched =
+        siblings.find((v) => v.origStem === subStem || subStem.startsWith(`${v.origStem}.`)) ||
+        (subEpKey ? siblings.find((v) => v.epKey === subEpKey) : undefined) ||
+        (siblings.length === 1 ? siblings[0] : undefined);
+      if (!matched) continue;
+      const grp = groupMap.get(matched.groupKey);
+      if (!grp) continue;
+      grp.items.push({
+        file: sub.file,
+        finalName: `${matched.finalStem}${suffix}`,
+        isVideo: false,
+      });
+      subtitleCount += 1;
+    }
+
+    const renamedFiles: Array<{ oldName: string; newName: string }> = [];
+    let strmGenerated = 0;
+    let upgradedCleaned = 0;
+    let lastDestCid = params.libraryRootCid;
+
+    for (const grp of groupMap.values()) {
+      const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
+      if (!ensured.ok || !ensured.cid) {
+        return {
+          ok: false,
+          receivedCount: landed.length,
+          renamedFiles,
+          strmGenerated,
+          msg: `已转存，但创建分类目录失败：${ensured.error}`,
+        };
+      }
+      lastDestCid = ensured.cid;
+
+      // Batch rename all changed filenames in chunks of 40 (1 API call per 40 items)
+      const toRename = grp.items
+        .filter((x) => x.finalName !== x.file.name)
+        .map((x) => ({ fid: x.file.fid, newName: x.finalName, oldName: x.file.name }));
+      if (toRename.length > 0) {
+        const rn = await batchRename115Real(
+          params.cookie,
+          toRename.map((x) => ({ fid: x.fid, newName: x.newName })),
+          grp.parentCid
+        );
+        if (rn.ok) {
+          for (const x of toRename) {
+            renamedFiles.push({ oldName: x.oldName, newName: x.newName });
+          }
+        } else if (rn.rateLimited) {
+          return {
+            ok: false,
+            receivedCount: videosToProcess.length,
+            renamedFiles,
+            strmGenerated,
+            msg: rn.error || '115 触发频率保护，已暂停批量改名',
+          };
+        }
+      }
+
+      // Batch move all video + subtitle files in this season group
+      const mv = await move115Real(
+        params.cookie,
+        grp.items.map((x) => x.file.fid),
+        ensured.cid
+      );
+      if (!mv.ok && mv.rateLimited) {
         return {
           ok: false,
           receivedCount: videosToProcess.length,
           renamedFiles,
           strmGenerated,
-          msg: rn.error || '115 触发频率保护，已暂停批量改名',
+          msg: mv.error || '115 触发频率保护，已暂停批量移动',
         };
       }
-    }
 
-    // Batch move all video + subtitle files in this season group
-    const mv = await move115Real(
-      params.cookie,
-      grp.items.map((x) => x.file.fid),
-      ensured.cid
-    );
-    if (!mv.ok && mv.rateLimited) {
-      return {
-        ok: false,
-        receivedCount: videosToProcess.length,
-        renamedFiles,
-        strmGenerated,
-        msg: mv.error || '115 触发频率保护，已暂停批量移动',
-      };
-    }
-
-    // Optional: clean older lower-quality duplicates in the target folder (move to 115 Recycle Bin)
-    if (params.upgradeDeleteOld) {
-      const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType);
-      if (dedup.ok && dedup.removed > 0) {
-        upgradedCleaned += dedup.removed;
+      // Optional: clean older lower-quality duplicates in the target folder (move to 115 Recycle Bin)
+      if (params.upgradeDeleteOld) {
+        const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType);
+        if (dedup.ok && dedup.removed > 0) {
+          upgradedCleaned += dedup.removed;
+        }
       }
-    }
 
-    // 7. Automatically write .strm files + manifest entries pointing to CloudSub 302 accelerator
-    if (params.strmConfig?.enable) {
-      for (const { file: f, finalName, isVideo } of grp.items) {
-        if (!isVideo || !f.pickCode) continue;
-        const wr = writeStrmFile({
-          strmRoot: params.strmConfig.dir,
-          baseUrl: params.strmConfig.baseUrl,
-          secret: params.strmConfig.secret,
-          relativeSegments: grp.targetSegments,
-          mediaFileName: finalName,
-          pickCode: f.pickCode,
-        });
-        if (wr.ok) {
-          strmGenerated += 1;
-          if (wr.strmPath) {
-            recordStrmManifestEntry({
-              strmRoot: params.strmConfig.dir,
-              strmPath: wr.strmPath,
-              fid: f.fid,
-              pickCode: f.pickCode,
-              fileName: finalName,
-            });
+      // 7. Automatically write .strm files + manifest entries pointing to CloudSub 302 accelerator
+      if (params.strmConfig?.enable) {
+        for (const { file: f, finalName, isVideo } of grp.items) {
+          if (!isVideo || !f.pickCode) continue;
+          const wr = writeStrmFile({
+            strmRoot: params.strmConfig.dir,
+            baseUrl: params.strmConfig.baseUrl,
+            secret: params.strmConfig.secret,
+            relativeSegments: grp.targetSegments,
+            mediaFileName: finalName,
+            pickCode: f.pickCode,
+          });
+          if (wr.ok) {
+            strmGenerated += 1;
+            if (wr.strmPath) {
+              recordStrmManifestEntry({
+                strmRoot: params.strmConfig.dir,
+                strmPath: wr.strmPath,
+                fid: f.fid,
+                pickCode: f.pickCode,
+                fileName: finalName,
+              });
+            }
           }
         }
       }
     }
-  }
 
-  // Clean emptied wrapper folders bottom-up (batch delete; preserves non-empty companion folders!)
-  const emptyWrapperFids: string[] = [];
-  for (const dirFid of foldersToClean) {
-    const checkEmpty = await list115FilesReal(params.cookie, dirFid, 5);
-    if (checkEmpty.rateLimited) break;
-    if (checkEmpty.ok && checkEmpty.items.length === 0) {
-      emptyWrapperFids.push(dirFid);
+    // 8. Immediately clean pre-scraped junk (.nfo / .jpg / .png / extrafanart) and wrapper folders
+    let junkCleaned = 0;
+    if (
+      rxCid &&
+      discoveredSeries.length === 0 &&
+      !rateLimitAborted &&
+      !hitVideoCap &&
+      (archivedVideoCount > 0 || excludedVideoFids.length > 0)
+    ) {
+      // All target/routed videos & subtitles have been moved out; wipe isolated receive folder in 1 call
+      const delRx = await delete115Real(params.cookie, [rxCid]);
+      if (delRx.ok) {
+        junkCleaned = junkEntries.length;
+      }
+    } else {
+      const companionFolders = new Set(discoveredSeries.map((d) => d.rawFolderName));
+      const junkToDelete = junkEntries
+        .filter((j) => !j.relFolders.some((seg) => companionFolders.has(seg)))
+        .map((j) => j.fid);
+      if (junkToDelete.length > 0 && !rateLimitAborted) {
+        const delJ = await delete115Real(params.cookie, junkToDelete);
+        if (delJ.ok) junkCleaned = junkToDelete.length;
+      }
+
+      // Clean emptied wrapper folders bottom-up (preserves non-empty companion folders!)
+      const emptyWrapperFids: string[] = [];
+      const dirsToCheck = rxCid ? [...foldersToClean, rxCid] : foldersToClean;
+      for (const dirFid of dirsToCheck) {
+        const checkEmpty = await list115FilesReal(params.cookie, dirFid, 5);
+        if (checkEmpty.rateLimited) break;
+        if (checkEmpty.ok && checkEmpty.items.length === 0) {
+          emptyWrapperFids.push(dirFid);
+        }
+      }
+      if (emptyWrapperFids.length > 0) {
+        await delete115Real(params.cookie, emptyWrapperFids);
+      }
     }
-  }
-  if (emptyWrapperFids.length > 0) {
-    await delete115Real(params.cookie, emptyWrapperFids);
-  }
 
-  const extras: string[] = [];
-  if (subtitleCount > 0) extras.push(`附带字幕 ${subtitleCount} 个`);
-  if (routedOtherCount > 0) extras.push(`分流至其他已订阅剧集 ${routedOtherCount} 个`);
-  if (excludedVideoFids.length > 0) {
-    extras.push(
-      `剔除非订阅无关剧 ${excludedVideoFids.length} 个${ownership.excludedFolders.length ? `（${ownership.excludedFolders.slice(0, 3).join('、')}）` : ''}`
-    );
-  }
-  if (discoveredSeries.length > 0) {
-    extras.push(
-      `发现同系列/衍生作品 ${discoveredSeries.map((d) => `《${d.cleanedTitle}》`).join('、')} 已留存暂存区待确认订阅`
-    );
-  }
-  if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 302 STRM`);
-  if (upgradedCleaned > 0) extras.push(`洗版移入回收站旧版 ${upgradedCleaned} 个`);
-  const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
+    const extras: string[] = [];
+    if (subtitleCount > 0) extras.push(`附带字幕 ${subtitleCount} 个`);
+    if (routedOtherCount > 0) extras.push(`分流至其他已订阅剧集 ${routedOtherCount} 个`);
+    if (excludedVideoFids.length > 0) {
+      extras.push(
+        `剔除非订阅无关剧 ${excludedVideoFids.length} 个${ownership.excludedFolders.length ? `（${ownership.excludedFolders.slice(0, 3).join('、')}）` : ''}`
+      );
+    }
+    if (discoveredSeries.length > 0) {
+      extras.push(
+        `发现同系列/衍生作品 ${discoveredSeries.map((d) => `《${d.cleanedTitle}》`).join('、')} 已留存暂存区待确认订阅`
+      );
+    }
+    if (junkCleaned > 0) extras.push(`清理残留刮削文件 ${junkCleaned} 项`);
+    if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 302 STRM`);
+    if (upgradedCleaned > 0) extras.push(`洗版移入回收站旧版 ${upgradedCleaned} 个`);
+    const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
 
-  if (archivedVideoCount === 0 && excludedVideoFids.length > 0 && discoveredSeries.length === 0) {
+    if (archivedVideoCount === 0 && excludedVideoFids.length > 0 && discoveredSeries.length === 0) {
+      return {
+        ok: false,
+        receivedCount: 0,
+        renamedFiles,
+        strmGenerated: 0,
+        upgradedCleaned: 0,
+        junkCleaned,
+        excludedCount: excludedVideoFids.length,
+        routedOtherCount: 0,
+        discoveredSeries,
+        msg: `分享内 ${excludedVideoFids.length} 个视频均与当前「${cls.category}」订阅类型/年份不符，已自动移入 115 回收站防止错入库`,
+      };
+    }
+
     return {
-      ok: false,
-      receivedCount: 0,
+      ok: true,
+      receivedCount: archivedVideoCount,
       renamedFiles,
-      strmGenerated: 0,
-      upgradedCleaned: 0,
+      strmGenerated,
+      upgradedCleaned,
+      junkCleaned,
       excludedCount: excludedVideoFids.length,
-      routedOtherCount: 0,
+      routedOtherCount,
       discoveredSeries,
-      msg: `分享内 ${excludedVideoFids.length} 个视频均与当前「${cls.category}」订阅类型/年份不符，已自动移入 115 回收站防止错入库`,
+      finalCid: lastDestCid,
+      msg: `115 真实转存完成：解包并批量归档 ${archivedVideoCount} 个视频（规范改名 ${renamedFiles.length} 个）至「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}`,
     };
+  } finally {
+    active115ReceiveCount = Math.max(0, active115ReceiveCount - 1);
   }
-
-  return {
-    ok: true,
-    receivedCount: archivedVideoCount,
-    renamedFiles,
-    strmGenerated,
-    upgradedCleaned,
-    excludedCount: excludedVideoFids.length,
-    routedOtherCount,
-    discoveredSeries,
-    finalCid: lastDestCid,
-    msg: `115 真实转存完成：解包并批量归档 ${archivedVideoCount} 个视频（规范改名 ${renamedFiles.length} 个）至「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}`,
-  };
 }
 
 /**
@@ -1863,6 +1966,8 @@ export async function archive115StagingReal(params: {
   tmdbApiKey?: string;
   customReplaceRules?: Array<[string, string]>;
   upgradeDeleteOld?: boolean;
+  protectedFolderNames?: string[];
+  skipRecentRxMinutes?: number;
   dry: boolean;
   strmConfig?: {
     enable: boolean;
@@ -1878,6 +1983,9 @@ export async function archive115StagingReal(params: {
   archivedCount: number;
   unmatchedCount: number;
   strmGenerated: number;
+  junkCleaned: number;
+  renamedFiles: Array<{ oldName: string; newName: string }>;
+  archivedTitles: string[];
   preview: Array<{ fileName: string; targetPath: string; finalName: string; matchedBy: string }>;
   msg: string;
 }> {
@@ -1890,20 +1998,47 @@ export async function archive115StagingReal(params: {
       archivedCount: 0,
       unmatchedCount: 0,
       strmGenerated: 0,
+      junkCleaned: 0,
+      renamedFiles: [],
+      archivedTitles: [],
       preview: [],
       msg: '未登录 115 网盘，请先在「网盘与分类路径」扫码登录 115',
     };
   }
+
+  const protectedNorms = (params.protectedFolderNames || [])
+    .map((n) => normalizeText(n))
+    .filter((n) => n.length >= 2);
+  const isProtectedTopFolder = (name: string): boolean => {
+    if (protectedNorms.length === 0) return false;
+    const norm = normalizeText(name);
+    if (!norm) return false;
+    return protectedNorms.some((pn) => norm.includes(pn) || pn.includes(norm));
+  };
+  const skipRecentMs = Math.max(0, params.skipRecentRxMinutes || 0) * 60_000;
 
   interface StagedEntry {
     file: P115FileEntry;
     parentCid: string;
     parentHint: string;
   }
+  interface FolderMeta {
+    fid: string;
+    parentCid: string;
+    name: string;
+    childDirFids: string[];
+    videoFids: string[];
+    junkFids: string[];
+    otherNonJunkFiles: number;
+    hasProtectedChild: boolean;
+  }
   const videos: StagedEntry[] = [];
   const subtitles: StagedEntry[] = [];
   const foldersToClean: string[] = [];
+  const folderMeta = new Map<string, FolderMeta>();
+  const rootJunkFiles: Array<{ fid: string; name: string; stem: string }> = [];
   let rateLimitErr = '';
+  const rootStagingCid = params.stagingCid || '0';
 
   const scan = async (cid: string, hint: string, depth: number) => {
     if (rateLimitErr || depth > 4 || videos.length >= 160) return;
@@ -1913,20 +2048,72 @@ export async function archive115StagingReal(params: {
       return;
     }
     if (!listed.ok) return;
+
+    const currentMeta = folderMeta.get(cid);
     for (const item of listed.items) {
       if (rateLimitErr || videos.length >= 160) break;
       if (item.isDir) {
-        await scan(item.fid, [hint, item.name].filter(Boolean).join(' '), depth + 1);
+        if (depth === 0) {
+          const rxMatch = item.name.match(CS_RX_FOLDER_RE);
+          if (rxMatch && skipRecentMs > 0) {
+            const rxTs = Number(rxMatch[1]);
+            if (Number.isFinite(rxTs) && Date.now() - rxTs < skipRecentMs) {
+              continue;
+            }
+          }
+          if (isProtectedTopFolder(item.name)) {
+            continue;
+          }
+        }
+        if (isScrapedJunkDir(item.name)) {
+          if (currentMeta) {
+            currentMeta.junkFids.push(item.fid);
+          } else {
+            // Standalone junk dir directly under staging root
+            rootJunkFiles.push({ fid: item.fid, name: item.name, stem: item.name.toLowerCase() });
+          }
+          continue;
+        }
+        const meta: FolderMeta = {
+          fid: item.fid,
+          parentCid: cid,
+          name: item.name,
+          childDirFids: [],
+          videoFids: [],
+          junkFids: [],
+          otherNonJunkFiles: 0,
+          hasProtectedChild: false,
+        };
+        folderMeta.set(item.fid, meta);
+        if (currentMeta) currentMeta.childDirFids.push(item.fid);
+
+        const nextHint = CS_RX_FOLDER_RE.test(item.name)
+          ? hint
+          : [hint, item.name].filter(Boolean).join(' ');
+        await scan(item.fid, nextHint, depth + 1);
         foldersToClean.push(item.fid);
       } else if (VIDEO_EXT_RE.test(item.name)) {
         videos.push({ file: item, parentCid: cid, parentHint: hint });
+        if (currentMeta) currentMeta.videoFids.push(item.fid);
       } else if (SUBTITLE_EXT_RE.test(item.name)) {
         subtitles.push({ file: item, parentCid: cid, parentHint: hint });
+      } else if (isScrapedJunkFile(item.name)) {
+        if (currentMeta) {
+          currentMeta.junkFids.push(item.fid);
+        } else {
+          rootJunkFiles.push({
+            fid: item.fid,
+            name: item.name,
+            stem: item.name.replace(/\.[^.]+$/, '').toLowerCase(),
+          });
+        }
+      } else {
+        if (currentMeta) currentMeta.otherNonJunkFiles += 1;
       }
     }
   };
 
-  await scan(params.stagingCid || '0', '', 0);
+  await scan(rootStagingCid, '', 0);
   if (rateLimitErr && videos.length === 0) {
     return {
       ok: false,
@@ -1936,12 +2123,106 @@ export async function archive115StagingReal(params: {
       archivedCount: 0,
       unmatchedCount: 0,
       strmGenerated: 0,
+      junkCleaned: 0,
+      renamedFiles: [],
+      archivedTitles: [],
       preview: [],
       msg: rateLimitErr,
     };
   }
 
+  const cleanStagingJunkAndEmptyDirs = async (
+    movedVideoFids: Set<string>,
+    movedRootStems: Set<string>
+  ): Promise<number> => {
+    if (params.dry || rateLimitErr) return 0;
+
+    interface Rollup {
+      movedVideos: number;
+      unmovedVideos: number;
+      otherNonJunk: number;
+      junkFids: string[];
+      hasProtected: boolean;
+    }
+    const rollupCache = new Map<string, Rollup>();
+    const computeRollup = (fid: string): Rollup => {
+      const cached = rollupCache.get(fid);
+      if (cached) return cached;
+      const meta = folderMeta.get(fid);
+      if (!meta) {
+        return { movedVideos: 0, unmovedVideos: 0, otherNonJunk: 0, junkFids: [], hasProtected: false };
+      }
+      let movedVideos = 0;
+      let unmovedVideos = 0;
+      for (const vf of meta.videoFids) {
+        if (movedVideoFids.has(vf)) movedVideos += 1;
+        else unmovedVideos += 1;
+      }
+      let otherNonJunk = meta.otherNonJunkFiles;
+      let hasProtected = meta.hasProtectedChild;
+      const junkFids = [...meta.junkFids];
+
+      for (const childFid of meta.childDirFids) {
+        const cr = computeRollup(childFid);
+        movedVideos += cr.movedVideos;
+        unmovedVideos += cr.unmovedVideos;
+        otherNonJunk += cr.otherNonJunk;
+        if (cr.hasProtected) hasProtected = true;
+        junkFids.push(...cr.junkFids);
+      }
+      const res: Rollup = { movedVideos, unmovedVideos, otherNonJunk, junkFids, hasProtected };
+      rollupCache.set(fid, res);
+      return res;
+    };
+
+    const junkFidsToDelete = new Set<string>();
+    for (const dirFid of foldersToClean) {
+      const r = computeRollup(dirFid);
+      if (
+        r.unmovedVideos === 0 &&
+        r.otherNonJunk === 0 &&
+        !r.hasProtected &&
+        r.junkFids.length > 0
+      ) {
+        for (const jf of r.junkFids) junkFidsToDelete.add(jf);
+      }
+    }
+
+    // Root-level junk files matching moved root videos (or exact scraped artwork when root videos were moved)
+    if (movedRootStems.size > 0) {
+      for (const rj of rootJunkFiles) {
+        const matchesMovedStem = [...movedRootStems].some(
+          (st) => st && (rj.stem === st || rj.stem.startsWith(`${st}-`) || rj.stem.startsWith(`${st}.`))
+        );
+        if (matchesMovedStem || SCRAPED_JUNK_EXACT_RE.test(rj.stem) || SCRAPED_JUNK_DIR_RE.test(rj.name)) {
+          junkFidsToDelete.add(rj.fid);
+        }
+      }
+    }
+
+    let cleaned = 0;
+    if (junkFidsToDelete.size > 0) {
+      const fids = [...junkFidsToDelete];
+      const del = await delete115Real(params.cookie, fids);
+      if (del.ok) cleaned = fids.length;
+    }
+
+    // Clean emptied staging folders bottom-up
+    const emptyFids: string[] = [];
+    for (const dirFid of foldersToClean) {
+      if (rateLimitErr) break;
+      const chk = await list115FilesReal(params.cookie, dirFid, 5);
+      if (chk.rateLimited) break;
+      if (chk.ok && chk.items.length === 0) emptyFids.push(dirFid);
+    }
+    if (emptyFids.length > 0) {
+      await delete115Real(params.cookie, emptyFids);
+    }
+    return cleaned;
+  };
+
   if (videos.length === 0) {
+    const junkCleaned = await cleanStagingJunkAndEmptyDirs(new Set(), new Set());
     return {
       ok: true,
       dry: params.dry,
@@ -1950,32 +2231,69 @@ export async function archive115StagingReal(params: {
       archivedCount: 0,
       unmatchedCount: 0,
       strmGenerated: 0,
+      junkCleaned,
+      renamedFiles: [],
+      archivedTitles: [],
       preview: [],
-      msg: '115 暂存目录中未检出待整理视频文件',
+      msg:
+        junkCleaned > 0
+          ? `115 暂存目录无待整理视频，已顺带清理残留刮削文件 ${junkCleaned} 项及空目录`
+          : '115 暂存目录中未检出待整理视频文件',
     };
   }
 
   const tmdbCache = new Map<string, RankingItem | null>();
-  const lookupTmdbByQuery = async (rawHint: string): Promise<RankingItem | null> => {
+  const lookupTmdbByQuery = async (rawHint: string, fileName: string): Promise<RankingItem | null> => {
     if (!params.tmdbApiKey?.trim()) return null;
     const cleaned = cleanTitleForDiscovery(rawHint, params.customReplaceRules).slice(0, 32);
     if (!cleaned || cleaned.length < 2) return null;
-    if (tmdbCache.has(cleaned)) return tmdbCache.get(cleaned) || null;
+    const combined = `${rawHint} ${fileName}`;
+    const yearMatch = combined.match(/(?:^|[^\d])(19[5-9]\d|20[0-3]\d)(?![\dxXpPkKmMgG])/);
+    const hintYear = yearMatch ? yearMatch[1] : '';
+    const looksEpisodic = /S\d{1,2}\s*E\d{1,3}|第\s*\d+\s*[集话期]|EP?\s*\d{1,3}\b|Season\s*\d{1,2}/i.test(
+      combined
+    );
+    const cacheKey = `${cleaned}::${hintYear}::${looksEpisodic ? 'tv' : 'any'}`;
+    if (tmdbCache.has(cacheKey)) return tmdbCache.get(cacheKey) || null;
+
     const res = await searchTmdb({
       base: params.tmdbBase || 'https://api.themoviedb.org/3',
       apiKey: params.tmdbApiKey,
       kw: cleaned,
       kind: 'multi',
     });
-    const hit = res.ok && res.items.length > 0 ? res.items[0] : null;
-    tmdbCache.set(cleaned, hit);
-    return hit;
+    if (!res.ok || res.items.length === 0) {
+      tmdbCache.set(cacheKey, null);
+      return null;
+    }
+
+    const normClean = normalizeText(cleaned);
+    let best: RankingItem = res.items[0];
+    let bestScore = -1;
+    for (const item of res.items.slice(0, 8)) {
+      let score = 0;
+      const normTitle = normalizeText(item.title);
+      const normOrig = normalizeText(item.original_title || '');
+      if (normClean && (normTitle === normClean || normOrig === normClean)) score += 3;
+      else if (normClean && (normTitle.includes(normClean) || normClean.includes(normTitle))) score += 1.5;
+      if (hintYear && item.year === hintYear) score += 2.5;
+      else if (hintYear && item.year && Math.abs(Number(item.year) - Number(hintYear)) <= 1) score += 0.8;
+      if (looksEpisodic && item.media_type === 'tv') score += 1.5;
+      if (!looksEpisodic && item.media_type === 'movie') score += 0.8;
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
+      }
+    }
+    tmdbCache.set(cacheKey, best);
+    return best;
   };
 
   interface PlannedGroup {
     targetSegments: string[];
     parentCid: string;
     mediaType: MediaType;
+    displayTitle: string;
     items: Array<{ file: P115FileEntry; finalName: string; isVideo: boolean }>;
   }
   const groupMap = new Map<string, PlannedGroup>();
@@ -2023,6 +2341,7 @@ export async function archive115StagingReal(params: {
     }
 
     let matchedBy = '';
+    let displayTitle = '';
     let targetMediaType: MediaType = 'tv';
     let targetSegments: string[] = [];
     let finalName = entry.file.name;
@@ -2041,12 +2360,13 @@ export async function archive115StagingReal(params: {
         overview: bestSub.overview,
       });
       const title = bestSub.official || bestSub.title;
+      displayTitle = title;
       const showDir = `${title}${bestSub.year ? ` (${bestSub.year})` : ''}${bestSub.tmdb_id ? ` {tmdb-${bestSub.tmdb_id}}` : ''}`;
       targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
       if (bestEval.season_dir) targetSegments.push(bestEval.season_dir);
       finalName = bestEval.formatted_file;
     } else {
-      const tmdbHit = await lookupTmdbByQuery(entry.parentHint || entry.file.name);
+      const tmdbHit = await lookupTmdbByQuery(entry.parentHint || entry.file.name, entry.file.name);
       if (tmdbHit) {
         const ev = evaluateMatchAndNaming({
           subTitle: tmdbHit.title,
@@ -2065,6 +2385,7 @@ export async function archive115StagingReal(params: {
           customReplaceRules: params.customReplaceRules,
         });
         matchedBy = `TMDB #${tmdbHit.tmdb_id}`;
+        displayTitle = tmdbHit.title;
         targetMediaType = tmdbHit.media_type;
         const cls = classifyMediaCategory({
           mediaType: tmdbHit.media_type,
@@ -2091,7 +2412,13 @@ export async function archive115StagingReal(params: {
     const key = `${entry.parentCid}::${targetSegments.join('/')}`;
     let grp = groupMap.get(key);
     if (!grp) {
-      grp = { targetSegments, parentCid: entry.parentCid, mediaType: targetMediaType, items: [] };
+      grp = {
+        targetSegments,
+        parentCid: entry.parentCid,
+        mediaType: targetMediaType,
+        displayTitle,
+        items: [],
+      };
       groupMap.set(key, grp);
     }
     grp.items.push({ file: entry.file, finalName, isVideo: true });
@@ -2135,6 +2462,9 @@ export async function archive115StagingReal(params: {
       archivedCount: 0,
       unmatchedCount,
       strmGenerated: 0,
+      junkCleaned: 0,
+      renamedFiles: [],
+      archivedTitles: [],
       preview,
       msg: `演练扫描完成：暂存区共 ${videos.length} 个视频，成功匹配 ${matchedCount} 个（未识别 ${unmatchedCount} 个保留原位）`,
     };
@@ -2143,6 +2473,10 @@ export async function archive115StagingReal(params: {
   let archivedCount = 0;
   let strmGenerated = 0;
   let upgradedCleaned = 0;
+  const movedVideoFids = new Set<string>();
+  const movedRootStems = new Set<string>();
+  const renamedFiles: Array<{ oldName: string; newName: string }> = [];
+  const archivedTitlesSet = new Set<string>();
 
   for (const grp of groupMap.values()) {
     const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
@@ -2150,12 +2484,21 @@ export async function archive115StagingReal(params: {
 
     const toRename = grp.items
       .filter((x) => x.finalName !== x.file.name)
-      .map((x) => ({ fid: x.file.fid, newName: x.finalName }));
+      .map((x) => ({ fid: x.file.fid, newName: x.finalName, oldName: x.file.name }));
     if (toRename.length > 0) {
-      const rn = await batchRename115Real(params.cookie, toRename, grp.parentCid);
+      const rn = await batchRename115Real(
+        params.cookie,
+        toRename.map((x) => ({ fid: x.fid, newName: x.newName })),
+        grp.parentCid
+      );
       if (rn.rateLimited) {
         rateLimitErr = rn.error || '115 触发频率保护';
         break;
+      }
+      if (rn.ok) {
+        for (const x of toRename) {
+          renamedFiles.push({ oldName: x.oldName, newName: x.newName });
+        }
       }
     }
 
@@ -2174,6 +2517,13 @@ export async function archive115StagingReal(params: {
 
     const movedVideos = grp.items.filter((x) => x.isVideo);
     archivedCount += movedVideos.length;
+    if (grp.displayTitle) archivedTitlesSet.add(grp.displayTitle);
+    for (const mvItem of movedVideos) {
+      movedVideoFids.add(mvItem.file.fid);
+      if (grp.parentCid === rootStagingCid) {
+        movedRootStems.add(mvItem.file.name.replace(VIDEO_EXT_RE, '').toLowerCase());
+      }
+    }
 
     if (params.upgradeDeleteOld) {
       const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType);
@@ -2207,19 +2557,11 @@ export async function archive115StagingReal(params: {
     }
   }
 
-  // Clean emptied staging folders bottom-up
-  const emptyFids: string[] = [];
-  for (const dirFid of foldersToClean) {
-    if (rateLimitErr) break;
-    const chk = await list115FilesReal(params.cookie, dirFid, 5);
-    if (chk.rateLimited) break;
-    if (chk.ok && chk.items.length === 0) emptyFids.push(dirFid);
-  }
-  if (emptyFids.length > 0) {
-    await delete115Real(params.cookie, emptyFids);
-  }
+  // Immediately clean scraped junk files (.nfo / .jpg / extrafanart) and emptied staging folders bottom-up
+  const junkCleaned = await cleanStagingJunkAndEmptyDirs(movedVideoFids, movedRootStems);
 
   const extras: string[] = [];
+  if (junkCleaned > 0) extras.push(`清理残留刮削文件 ${junkCleaned} 项`);
   if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 STRM`);
   if (upgradedCleaned > 0) extras.push(`清理旧画质 ${upgradedCleaned} 个`);
   if (unmatchedCount > 0) extras.push(`未识别保留 ${unmatchedCount} 个`);
@@ -2234,6 +2576,9 @@ export async function archive115StagingReal(params: {
     archivedCount,
     unmatchedCount,
     strmGenerated,
+    junkCleaned,
+    renamedFiles,
+    archivedTitles: [...archivedTitlesSet],
     preview,
     msg: `存量归档完成：扫描 ${videos.length} 个视频，成功归档 ${archivedCount} 个${extraStr}`,
   };
@@ -2409,6 +2754,1388 @@ export async function merge115DuplicateFoldersReal(
     movedItems,
     renamedOrphans,
     msg: `已合并 ${mergedFolders} 个重复 (1) 目录（迁移 ${movedItems} 项），修正 ${renamedOrphans} 个孤立后缀目录`,
+  };
+}
+
+export type LibraryRectifyExecPlan =
+  | {
+      op: 'move_or_merge_dir';
+      fid: string;
+      parentCid: string;
+      currentName: string;
+      targetSubCatSegments: [string, string];
+      canonicalShowDir: string;
+    }
+  | {
+      op: 'merge_dup_dir';
+      srcCid: string;
+      parentCid: string;
+      dstCid?: string;
+      cleanName: string;
+    }
+  | {
+      op: 'route_video_to_sub';
+      fids: string[];
+      parentCid: string;
+      renames: Array<{ fid: string; newName: string }>;
+      targetSegments: string[];
+    }
+  | {
+      op: 'trash_files';
+      fids: string[];
+    };
+
+const SEASON_FOLDER_RE = /^(season\s*\d+|specials?|sp|ova|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+)$/i;
+
+function splitCloudPathSegments(p: string): string[] {
+  return String(p || '')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Read-only multi-path 115 media library audit (媒体库扫描矫正 - 预览阶段):
+ * Supports scanning the entire media library root OR any user-selected list of 115 folders.
+ * Detects:
+ * 1) Misclassified show directories (e.g., 玩具总动员 in 动漫/欧美动画 -> 电影/动画电影)
+ * 2) Duplicate "(1)" / "（1）" directories
+ * 3) Mixed wrong-format / wrong-year / unrelated videos inside a show directory
+ * 4) Duplicate lower-quality episodes in the same folder
+ * 5) Loose unorganized videos in manually selected directories
+ * 6) Empty directories & leftover pure-scraped-junk folders (nfo/jpg/extrafanart)
+ */
+export async function scan115LibraryAuditReal(params: {
+  cookie: string;
+  libraryRootCid: string;
+  libraryRootPath?: string;
+  stagingCid?: string;
+  stagingPath?: string;
+  targetRoots?: LibraryRectifyTargetRoot[];
+  subs: Subscription[];
+  categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
+  tmdbBase?: string;
+  tmdbApiKey?: string;
+  customReplaceRules?: Array<[string, string]>;
+  protectedStagingFolders?: string[];
+}): Promise<{
+  ok: boolean;
+  scannedRoots: LibraryRectifyTargetRoot[];
+  scannedDirs: number;
+  scannedShows: number;
+  scannedVideos: number;
+  rateLimited: boolean;
+  items: LibraryRectifyItem[];
+  plans: Record<string, LibraryRectifyExecPlan>;
+  msg: string;
+}> {
+  if (!params.cookie.trim()) {
+    return {
+      ok: false,
+      scannedRoots: [],
+      scannedDirs: 0,
+      scannedShows: 0,
+      scannedVideos: 0,
+      rateLimited: false,
+      items: [],
+      plans: {},
+      msg: '未登录 115 网盘，请先在「网盘与分类路径」扫码登录 115',
+    };
+  }
+
+  const libRootCid = String(params.libraryRootCid || '0').trim() || '0';
+  const libRootSegs = splitCloudPathSegments(params.libraryRootPath || '');
+  const requestedRoots = (params.targetRoots || [])
+    .filter((r) => r && String(r.cid || '').trim())
+    .map((r) => ({ cid: String(r.cid).trim(), path: String(r.path || '/').trim() || '/' }));
+
+  const effectiveRoots: LibraryRectifyTargetRoot[] =
+    requestedRoots.length > 0
+      ? requestedRoots
+      : [{ cid: libRootCid, path: params.libraryRootPath || '/媒体库' }];
+
+  const isDefaultFullScan = requestedRoots.length === 0;
+  const items: LibraryRectifyItem[] = [];
+  const plans: Record<string, LibraryRectifyExecPlan> = {};
+  const visitedCids = new Set<string>();
+  let scannedDirs = 0;
+  let scannedShows = 0;
+  let scannedVideos = 0;
+  let seq = 0;
+  let rateLimitErr = '';
+  const MAX_DIRS = 240;
+
+  const addIssue = (item: Omit<LibraryRectifyItem, 'id'>, plan: LibraryRectifyExecPlan) => {
+    const id = `rect_${++seq}`;
+    items.push({ id, ...item });
+    plans[id] = plan;
+  };
+
+  interface ResolvedShowMeta {
+    title: string;
+    alias: string;
+    year: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    genres: string[];
+    region: MediaRegion;
+    categoryOverride?: MediaCategory | '';
+    overview: string;
+    hasCrossFormatCounterpart?: boolean;
+    counterpartYear?: string;
+    source: string;
+  }
+
+  const tmdbDetailCache = new Map<string, ResolvedShowMeta | null>();
+  const tmdbSearchCache = new Map<string, RankingItem | null>();
+
+  const lookupTmdbSearchSmart = async (
+    rawQuery: string,
+    hintYear: string,
+    preferTv: boolean
+  ): Promise<RankingItem | null> => {
+    if (!params.tmdbApiKey?.trim()) return null;
+    const cleaned = cleanTitleForDiscovery(rawQuery, params.customReplaceRules).slice(0, 36);
+    if (!cleaned || cleaned.length < 2) return null;
+    const key = `${cleaned}::${hintYear}::${preferTv ? 'tv' : 'movie'}`;
+    if (tmdbSearchCache.has(key)) return tmdbSearchCache.get(key) || null;
+
+    const res = await searchTmdb({
+      base: params.tmdbBase || 'https://api.themoviedb.org/3',
+      apiKey: params.tmdbApiKey,
+      kw: cleaned,
+      kind: 'multi',
+    });
+    if (!res.ok || res.items.length === 0) {
+      tmdbSearchCache.set(key, null);
+      return null;
+    }
+    const normQ = normalizeText(cleaned);
+    let best: RankingItem | null = null;
+    let bestScore = 0;
+    for (const cand of res.items.slice(0, 8)) {
+      const sim = computeTitleSimilarityFast(
+        cleaned,
+        cand.title,
+        cand.original_title || '',
+        params.customReplaceRules || []
+      );
+      let score = sim * 4;
+      const nt = normalizeText(cand.title);
+      const no = normalizeText(cand.original_title || '');
+      if (normQ && (nt === normQ || no === normQ)) score += 2;
+      if (hintYear && cand.year === hintYear) score += 2;
+      else if (hintYear && cand.year && Math.abs(Number(cand.year) - Number(hintYear)) <= 1) score += 0.6;
+      if (preferTv && cand.media_type === 'tv') score += 1.2;
+      if (!preferTv && cand.media_type === 'movie') score += 1.0;
+      if (sim >= 0.72 && score > bestScore) {
+        bestScore = score;
+        best = cand;
+      }
+    }
+    tmdbSearchCache.set(key, best);
+    return best;
+  };
+
+  const resolveShowMeta = async (
+    rawFolderName: string,
+    hasEpisodicContent: boolean
+  ): Promise<ResolvedShowMeta | null> => {
+    const tmdbMatch = rawFolderName.match(/\{tmdb-(\d+)\}/i);
+    const parsedTmdbId = tmdbMatch ? Number(tmdbMatch[1]) : 0;
+    const yearMatch = rawFolderName.match(/[（(](19[5-9]\d|20[0-3]\d)[)）]/);
+    const parsedYear = yearMatch ? yearMatch[1] : '';
+    const strippedName = rawFolderName
+      .replace(/\{tmdb-\d+\}/gi, '')
+      .replace(/[（(](19[5-9]\d|20[0-3]\d)[)）]/g, '')
+      .trim();
+    const normFolder = normalizeText(strippedName);
+
+    // 1. Check user subscriptions first (authoritative overrides & cross-format flags)
+    if (parsedTmdbId > 0) {
+      const sameIdSubs = params.subs.filter((s) => s.tmdb_id === parsedTmdbId);
+      const exactSub =
+        sameIdSubs.find((s) => {
+          const sim = computeTitleSimilarityFast(
+            strippedName,
+            s.official || s.title,
+            s.alias || '',
+            params.customReplaceRules || []
+          );
+          return sim >= 0.75;
+        }) || (sameIdSubs.length === 1 ? sameIdSubs[0] : undefined);
+      if (exactSub) {
+        return {
+          title: exactSub.official || exactSub.title,
+          alias: exactSub.alias || '',
+          year: exactSub.year || parsedYear,
+          tmdbId: exactSub.tmdb_id,
+          mediaType: exactSub.media_type,
+          genres: exactSub.genres || [],
+          region: exactSub.region || '其他',
+          categoryOverride: exactSub.category_override,
+          overview: exactSub.overview || '',
+          source: `订阅 #${exactSub.id}`,
+        };
+      }
+    } else if (normFolder.length >= 2) {
+      let bestSub: Subscription | null = null;
+      let bestSim = 0;
+      for (const s of params.subs) {
+        const sim = computeTitleSimilarityFast(
+          strippedName,
+          s.official || s.title,
+          s.alias || '',
+          params.customReplaceRules || []
+        );
+        const yearOk = !parsedYear || !s.year || parsedYear === s.year;
+        if (sim >= 0.85 && yearOk && sim > bestSim) {
+          bestSim = sim;
+          bestSub = s;
+        }
+      }
+      if (bestSub) {
+        return {
+          title: bestSub.official || bestSub.title,
+          alias: bestSub.alias || '',
+          year: bestSub.year || parsedYear,
+          tmdbId: bestSub.tmdb_id,
+          mediaType: bestSub.media_type,
+          genres: bestSub.genres || [],
+          region: bestSub.region || '其他',
+          categoryOverride: bestSub.category_override,
+          overview: bestSub.overview || '',
+          source: `订阅 #${bestSub.id}`,
+        };
+      }
+    }
+
+    // 2. Authoritative TMDB detail lookup by {tmdb-id}
+    if (parsedTmdbId > 0 && params.tmdbApiKey?.trim()) {
+      const order: MediaType[] = hasEpisodicContent ? ['tv', 'movie'] : ['movie', 'tv'];
+      for (const mt of order) {
+        const cacheKey = `${mt}:${parsedTmdbId}`;
+        if (tmdbDetailCache.has(cacheKey)) {
+          const cached = tmdbDetailCache.get(cacheKey);
+          if (cached) {
+            const sim = computeTitleSimilarityFast(
+              strippedName,
+              cached.title,
+              cached.alias,
+              params.customReplaceRules || []
+            );
+            if (sim >= 0.65 || !strippedName) return cached;
+          }
+          continue;
+        }
+        const detail = await fetchTmdbDetail({
+          base: params.tmdbBase || 'https://api.themoviedb.org/3',
+          apiKey: params.tmdbApiKey,
+          tmdbId: parsedTmdbId,
+          mediaType: mt,
+        });
+        if (detail.ok && detail.item) {
+          const d = detail.item;
+          const resolved: ResolvedShowMeta = {
+            title: d.title,
+            alias: d.original_title || '',
+            year: d.year || parsedYear,
+            tmdbId: parsedTmdbId,
+            mediaType: mt,
+            genres: d.genres || [],
+            region: d.region || '其他',
+            overview: d.overview || '',
+            source: `TMDB ${mt === 'movie' ? '电影' : '剧集'} #${parsedTmdbId}`,
+          };
+          tmdbDetailCache.set(cacheKey, resolved);
+          const sim = computeTitleSimilarityFast(
+            strippedName,
+            resolved.title,
+            resolved.alias,
+            params.customReplaceRules || []
+          );
+          if (sim >= 0.65 || !strippedName) return resolved;
+        } else {
+          tmdbDetailCache.set(cacheKey, null);
+        }
+      }
+    }
+
+    // 3. Fallback TMDB search by folder name + year
+    if (strippedName.length >= 2 && params.tmdbApiKey?.trim()) {
+      const hit = await lookupTmdbSearchSmart(strippedName, parsedYear, hasEpisodicContent);
+      if (hit) {
+        return {
+          title: hit.title,
+          alias: hit.original_title || '',
+          year: hit.year || parsedYear,
+          tmdbId: hit.tmdb_id,
+          mediaType: hit.media_type,
+          genres: hit.genres || [],
+          region: hit.region || '其他',
+          overview: hit.overview || '',
+          source: `TMDB 检索 #${hit.tmdb_id}`,
+        };
+      }
+    }
+    return null;
+  };
+
+  const getRelSegmentsFromLibrary = (fullPathSegs: string[]): string[] | null => {
+    if (libRootSegs.length === 0) return fullPathSegs;
+    if (fullPathSegs.length < libRootSegs.length) return null;
+    for (let i = 0; i < libRootSegs.length; i++) {
+      if (fullPathSegs[i].toLowerCase() !== libRootSegs[i].toLowerCase()) return null;
+    }
+    return fullPathSegs.slice(libRootSegs.length);
+  };
+
+  const auditShowFolder = async (
+    showCid: string,
+    parentCid: string,
+    showName: string,
+    fullPathSegs: string[],
+    directChildren: P115FileEntry[]
+  ) => {
+    scannedShows += 1;
+    const currentPathStr = '/' + fullPathSegs.join('/');
+
+    // Collect videos + subtitles directly inside show folder and inside Season subfolders
+    const folderBatches: Array<{
+      folderCid: string;
+      folderPath: string;
+      videos: P115FileEntry[];
+      subtitles: P115FileEntry[];
+    }> = [];
+
+    const directVideos = directChildren.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
+    const directSubs = directChildren.filter((x) => !x.isDir && SUBTITLE_EXT_RE.test(x.name));
+    const subDirs = directChildren.filter((x) => x.isDir);
+
+    if (directVideos.length > 0 || directSubs.length > 0) {
+      folderBatches.push({
+        folderCid: showCid,
+        folderPath: currentPathStr,
+        videos: directVideos,
+        subtitles: directSubs,
+      });
+    }
+
+    let hasSeasonDirs = false;
+    const seasonDupHandled = new Set<string>();
+
+    // Check duplicate (1) Season folders inside show
+    for (const sd of subDirs) {
+      const { base, isDup } = stripDuplicateSuffix(sd.name);
+      if (!isDup) continue;
+      const canonical = findMatching115Dir(
+        subDirs.filter((x) => x.fid !== sd.fid && !stripDuplicateSuffix(x.name).isDup),
+        base
+      );
+      seasonDupHandled.add(sd.fid);
+      addIssue(
+        {
+          kind: 'duplicate_dir',
+          severity: 'high',
+          title: `${showName} / ${sd.name}`,
+          currentPath: `${currentPathStr}/${sd.name}`,
+          targetPath: canonical ? `合并至 ${currentPathStr}/${canonical.name}` : `重命名为 ${base}`,
+          actionLabel: canonical ? '合并重复季目录' : '去除 (1) 后缀',
+          reason: canonical
+            ? `检测到与「${canonical.name}」重复的 (1) 季目录，可安全合并并删除空目录`
+            : `检测到孤立的 (1) 后缀目录，可规范改名为「${base}」`,
+          selectedByDefault: true,
+        },
+        {
+          op: 'merge_dup_dir',
+          srcCid: sd.fid,
+          parentCid: showCid,
+          dstCid: canonical?.fid,
+          cleanName: base,
+        }
+      );
+    }
+
+    for (const sd of subDirs) {
+      if (rateLimitErr || scannedDirs >= MAX_DIRS) break;
+      if (seasonDupHandled.has(sd.fid)) continue;
+      if (isScrapedJunkDir(sd.name)) continue;
+      if (SEASON_FOLDER_RE.test(sd.name)) hasSeasonDirs = true;
+      if (visitedCids.has(sd.fid)) continue;
+      visitedCids.add(sd.fid);
+      scannedDirs += 1;
+
+      const sList = await list115AllFilesReal(params.cookie, sd.fid, 400);
+      if (sList.rateLimited) {
+        rateLimitErr = sList.error || '115 触发频率保护';
+        break;
+      }
+      if (!sList.ok) continue;
+
+      if (sList.items.length === 0) {
+        addIssue(
+          {
+            kind: 'empty_or_junk',
+            severity: 'low',
+            title: `${showName} / ${sd.name}`,
+            currentPath: `${currentPathStr}/${sd.name}`,
+            targetPath: '移入 115 回收站',
+            actionLabel: '清理空季目录',
+            reason: '该子目录内无任何文件，为空目录残留',
+            selectedByDefault: true,
+          },
+          { op: 'trash_files', fids: [sd.fid] }
+        );
+        continue;
+      }
+
+      const vids = sList.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
+      const subsList = sList.items.filter((x) => !x.isDir && SUBTITLE_EXT_RE.test(x.name));
+      folderBatches.push({
+        folderCid: sd.fid,
+        folderPath: `${currentPathStr}/${sd.name}`,
+        videos: vids,
+        subtitles: subsList,
+      });
+    }
+
+    const allVideos = folderBatches.flatMap((b) => b.videos);
+    scannedVideos += allVideos.length;
+
+    const hasEpisodicFiles = allVideos.some((v) => /S\d{1,2}\s*E\d{1,4}|第\s*\d+\s*[集话]|EP\s*\d{1,3}/i.test(v.name));
+    const hasEpisodicContent = hasSeasonDirs || hasEpisodicFiles;
+
+    const meta = await resolveShowMeta(showName, hasEpisodicContent);
+    if (!meta) return;
+
+    const cls = classifyMediaCategory({
+      mediaType: meta.mediaType,
+      genres: meta.genres,
+      region: meta.region,
+      categoryDirs: params.categoryDirs,
+      categoryOverride: meta.categoryOverride,
+      title: meta.title,
+      alias: meta.alias,
+      overview: meta.overview,
+    });
+
+    const canonicalShowDir = `${meta.title}${meta.year ? ` (${meta.year})` : ''}${meta.tmdbId ? ` {tmdb-${meta.tmdbId}}` : ''}`;
+    const expectedRel = [cls.categoryFolder, cls.subCategory, canonicalShowDir];
+    const currentRel = getRelSegmentsFromLibrary(fullPathSegs);
+
+    // Check 1: Misclassified category / subcategory / outside library root / non-canonical show dir name
+    const catSubMatch =
+      currentRel &&
+      currentRel.length >= 3 &&
+      currentRel[0].toLowerCase() === expectedRel[0].toLowerCase() &&
+      currentRel[1].toLowerCase() === expectedRel[1].toLowerCase();
+    const showNameMatch =
+      currentRel &&
+      currentRel.length === 3 &&
+      currentRel[2].toLowerCase() === expectedRel[2].toLowerCase();
+
+    if (!catSubMatch) {
+      const fromCatLabel =
+        currentRel && currentRel.length >= 2 ? `「${currentRel[0]}/${currentRel[1]}」` : `库外路径「${currentPathStr}」`;
+      addIssue(
+        {
+          kind: 'misclassified_dir',
+          severity: 'high',
+          title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
+          currentPath: currentPathStr,
+          targetPath: `/${[...libRootSegs, ...expectedRel].join('/')}`,
+          actionLabel: currentRel ? '迁移至正确分区' : '规整入库',
+          reason: `按 ${meta.source} 判定应归属「${cls.categoryFolder}/${cls.subCategory}」，当前位于${fromCatLabel}`,
+          selectedByDefault: true,
+          fileCount: allVideos.length,
+        },
+        {
+          op: 'move_or_merge_dir',
+          fid: showCid,
+          parentCid,
+          currentName: showName,
+          targetSubCatSegments: [cls.categoryFolder, cls.subCategory],
+          canonicalShowDir,
+        }
+      );
+    } else if (!showNameMatch) {
+      addIssue(
+        {
+          kind: 'misclassified_dir',
+          severity: 'low',
+          title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
+          currentPath: currentPathStr,
+          targetPath: `/${[...libRootSegs, ...expectedRel].join('/')}`,
+          actionLabel: '规范目录命名',
+          reason: `分类分区正确，可补全规范目录名「${canonicalShowDir}」便于 Emby 精准识别`,
+          selectedByDefault: false,
+          fileCount: allVideos.length,
+        },
+        {
+          op: 'move_or_merge_dir',
+          fid: showCid,
+          parentCid,
+          currentName: showName,
+          targetSubCatSegments: [cls.categoryFolder, cls.subCategory],
+          canonicalShowDir,
+        }
+      );
+    }
+
+    // Check 2: Mixed wrong-format / wrong-year / unrelated videos inside show folder
+    const subRef: ShareOwnershipSubRef = {
+      id: 0,
+      title: meta.title,
+      alias: meta.alias,
+      year: meta.year,
+      status: 'active',
+      mediaType: meta.mediaType,
+      category: cls.category,
+      subCategory: cls.subCategory,
+      hasCrossFormatCounterpart: meta.hasCrossFormatCounterpart,
+      counterpartYear: meta.counterpartYear,
+    };
+
+    for (const batch of folderBatches) {
+      const flaggedFids = new Set<string>();
+
+      for (const vid of batch.videos) {
+        let wrongReason = '';
+        if (hasShareEntryFormatOrYearConflict(vid.name, subRef)) {
+          wrongReason = `文件名包含与当前「${cls.category}/${cls.subCategory}」(${meta.year || '—'}) 冲突的年份或形态标识（疑似真人剧/动漫混包或短剧）`;
+        } else if (
+          meta.mediaType === 'movie' &&
+          /S0?[1-9]\s*E\d{1,3}/i.test(vid.name) &&
+          batch.videos.filter((x) => /S0?[1-9]\s*E\d{1,3}/i.test(x.name)).length >= 2
+        ) {
+          wrongReason = `当前目录为电影「${meta.title}」，但该文件为多集剧集分集文件`;
+        } else {
+          // Check if video filename prefix clearly names a completely unrelated show
+          const stem = vid.name.replace(VIDEO_EXT_RE, '');
+          const prefix = stem
+            .split(/\s+-\s+S\d{1,2}E\d{1,4}|\bS\d{1,2}E\d{1,4}\b|第\s*\d+\s*[集话]|EP\s*\d{1,3}/i)[0]
+            .replace(/[（(](19|20)\d{2}[)）]/g, '')
+            .replace(/\{tmdb-\d+\}/gi, '')
+            .trim();
+          const cleanedPrefix = cleanTitleForDiscovery(prefix, params.customReplaceRules);
+          const normPfx = normalizeText(cleanedPrefix);
+          if (normPfx.length >= 2 && !/^(e|ep|s\d+)?\d+$/i.test(normPfx)) {
+            const sim = computeTitleSimilarityFast(
+              cleanedPrefix,
+              meta.title,
+              meta.alias,
+              params.customReplaceRules || []
+            );
+            if (sim < 0.42) {
+              wrongReason = `视频片名「${cleanedPrefix}」与所在目录「${meta.title}」相似度过低（${Math.round(sim * 100)}%），疑似错入库`;
+            }
+          }
+        }
+
+        if (!wrongReason) continue;
+        flaggedFids.add(vid.fid);
+
+        // Find matching sibling subtitle if any
+        const vidStem = vid.name.replace(VIDEO_EXT_RE, '').toLowerCase();
+        const siblingSubs = batch.subtitles.filter((s) => {
+          const { stem } = extractSubtitleLangAndExt(s.name);
+          const low = stem.toLowerCase();
+          return low === vidStem || low.startsWith(`${vidStem}.`);
+        });
+        const fidsToHandle = [vid.fid, ...siblingSubs.map((s) => s.fid)];
+
+        // Check if this misplaced video matches another subscription cleanly
+        const ext = vid.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+        let bestOtherSub: Subscription | null = null;
+        let bestOtherEval: ReturnType<typeof evaluateMatchAndNaming> | null = null;
+        for (const s of params.subs) {
+          if (s.tmdb_id === meta.tmdbId && s.media_type === meta.mediaType) continue;
+          const ev = evaluateMatchAndNaming({
+            subTitle: s.official || s.title,
+            alias: s.alias,
+            subYear: s.year,
+            tmdbId: s.tmdb_id,
+            mediaType: s.media_type,
+            genres: s.genres,
+            region: s.region,
+            categoryOverride: s.category_override,
+            overview: s.overview,
+            categoryDirs: params.categoryDirs,
+            note: vid.name,
+            fileNameOnly: vid.name,
+            seasonMap: s.season_map,
+            ext: ext.replace(/^\./, ''),
+            customReplaceRules: params.customReplaceRules,
+          });
+          if (ev.verdict !== 'rejected' && ev.score >= 0.72 && (!bestOtherEval || ev.score > bestOtherEval.score)) {
+            bestOtherSub = s;
+            bestOtherEval = ev;
+          }
+        }
+
+        if (bestOtherSub && bestOtherEval) {
+          const oCls = classifyMediaCategory({
+            mediaType: bestOtherSub.media_type,
+            genres: bestOtherSub.genres,
+            region: bestOtherSub.region,
+            categoryDirs: params.categoryDirs,
+            categoryOverride: bestOtherSub.category_override,
+            title: bestOtherSub.official || bestOtherSub.title,
+            alias: bestOtherSub.alias,
+            overview: bestOtherSub.overview,
+          });
+          const oTitle = bestOtherSub.official || bestOtherSub.title;
+          const oShowDir = `${oTitle}${bestOtherSub.year ? ` (${bestOtherSub.year})` : ''}${bestOtherSub.tmdb_id ? ` {tmdb-${bestOtherSub.tmdb_id}}` : ''}`;
+          const tSegs = [oCls.categoryFolder, oCls.subCategory, oShowDir];
+          if (bestOtherEval.season_dir) tSegs.push(bestOtherEval.season_dir);
+
+          const finalStem = bestOtherEval.formatted_file.replace(/\.[A-Za-z0-9]{2,5}$/, '');
+          const renames: Array<{ fid: string; newName: string }> = [];
+          if (bestOtherEval.formatted_file !== vid.name) {
+            renames.push({ fid: vid.fid, newName: bestOtherEval.formatted_file });
+          }
+          for (const subFile of siblingSubs) {
+            const { suffix } = extractSubtitleLangAndExt(subFile.name);
+            const newSubName = `${finalStem}${suffix}`;
+            if (newSubName !== subFile.name) renames.push({ fid: subFile.fid, newName: newSubName });
+          }
+
+          addIssue(
+            {
+              kind: 'mixed_wrong_video',
+              severity: 'high',
+              title: vid.name,
+              currentPath: `${batch.folderPath}/${vid.name}`,
+              targetPath: `/${[...libRootSegs, ...tSegs, bestOtherEval.formatted_file].join('/')}`,
+              actionLabel: '分流至正确订阅',
+              reason: `${wrongReason}；已命中订阅「${oTitle}」，可直接规范改名并迁移`,
+              selectedByDefault: true,
+            },
+            {
+              op: 'route_video_to_sub',
+              fids: fidsToHandle,
+              parentCid: batch.folderCid,
+              renames,
+              targetSegments: tSegs,
+            }
+          );
+        } else {
+          addIssue(
+            {
+              kind: 'mixed_wrong_video',
+              severity: 'high',
+              title: vid.name,
+              currentPath: `${batch.folderPath}/${vid.name}`,
+              targetPath: '移入 115 回收站（可恢复）',
+              actionLabel: '移出疑似错剧',
+              reason: wrongReason,
+              selectedByDefault: true,
+            },
+            { op: 'trash_files', fids: fidsToHandle }
+          );
+        }
+      }
+
+      // Check 3: Duplicate episodes (lower-quality versions) in same folder
+      const remainingVideos = batch.videos.filter((v) => !flaggedFids.has(v.fid));
+      if (remainingVideos.length >= 2) {
+        const epGroups = new Map<string, P115FileEntry[]>();
+        for (const v of remainingVideos) {
+          const epKey = extractEpisodeKeyFromFile(v.name, meta.mediaType);
+          if (!epKey) continue;
+          const arr = epGroups.get(epKey) || [];
+          arr.push(v);
+          epGroups.set(epKey, arr);
+        }
+        for (const [epKey, list] of epGroups.entries()) {
+          if (list.length < 2) continue;
+          const scored = list.map((f) => ({
+            file: f,
+            rank: computeQualityRank(extractReleaseTags(f.name)),
+          }));
+          scored.sort((a, b) => (b.rank !== a.rank ? b.rank - a.rank : b.file.size - a.file.size));
+          const best = scored[0];
+          for (const cand of scored.slice(1)) {
+            if (cand.rank < best.rank || (cand.rank === best.rank && cand.file.size < best.file.size * 0.85)) {
+              addIssue(
+                {
+                  kind: 'duplicate_episode',
+                  severity: 'medium',
+                  title: `${meta.title} · ${epKey}`,
+                  currentPath: `${batch.folderPath}/${cand.file.name}`,
+                  targetPath: `移入 115 回收站（保留高规格版：${best.file.name}）`,
+                  actionLabel: '清理重复旧版',
+                  reason: `同目录存在更高规格/更大体积版本（规格分 ${best.rank} vs ${cand.rank}）`,
+                  selectedByDefault: true,
+                },
+                { op: 'trash_files', fids: [cand.file.fid] }
+              );
+            }
+          }
+        }
+      }
+    }
+  };
+
+  const scanContainer = async (
+    cid: string,
+    parentCid: string,
+    fullPathSegs: string[],
+    relDepth: number
+  ) => {
+    if (rateLimitErr || relDepth > 4 || scannedDirs >= MAX_DIRS) return;
+    if (visitedCids.has(cid)) return;
+    visitedCids.add(cid);
+    scannedDirs += 1;
+
+    const listed = await list115AllFilesReal(params.cookie, cid, 500);
+    if (listed.rateLimited) {
+      rateLimitErr = listed.error || '115 触发频率保护';
+      return;
+    }
+    if (!listed.ok) return;
+
+    const dirs = listed.items.filter((x) => x.isDir);
+    const videos = listed.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
+    const subsFiles = listed.items.filter((x) => !x.isDir && SUBTITLE_EXT_RE.test(x.name));
+    const otherFiles = listed.items.filter(
+      (x) => !x.isDir && !VIDEO_EXT_RE.test(x.name) && !SUBTITLE_EXT_RE.test(x.name)
+    );
+    const folderName = fullPathSegs[fullPathSegs.length - 1] || '';
+
+    // Empty folder detection (never flag root itself)
+    if (relDepth > 0 && listed.items.length === 0) {
+      addIssue(
+        {
+          kind: 'empty_or_junk',
+          severity: 'low',
+          title: folderName,
+          currentPath: '/' + fullPathSegs.join('/'),
+          targetPath: '移入 115 回收站',
+          actionLabel: '清理空目录',
+          reason: '目录内无任何文件或子目录',
+          selectedByDefault: true,
+        },
+        { op: 'trash_files', fids: [cid] }
+      );
+      return;
+    }
+
+    // Pure scraped-junk folder detection (no videos, no subtitles, no non-junk files, only junk files/dirs)
+    const allDirsAreJunk = dirs.every((d) => isScrapedJunkDir(d.name));
+    const allOtherAreJunk = otherFiles.every((f) => isScrapedJunkFile(f.name));
+    if (
+      relDepth > 0 &&
+      videos.length === 0 &&
+      subsFiles.length === 0 &&
+      (dirs.length > 0 || otherFiles.length > 0) &&
+      allDirsAreJunk &&
+      allOtherAreJunk
+    ) {
+      addIssue(
+        {
+          kind: 'empty_or_junk',
+          severity: 'low',
+          title: folderName,
+          currentPath: '/' + fullPathSegs.join('/'),
+          targetPath: '移入 115 回收站',
+          actionLabel: '清理刮削残留目录',
+          reason: `该目录仅剩 ${listed.items.length} 个残留刮削文件/图片目录（无视频与字幕）`,
+          selectedByDefault: true,
+        },
+        { op: 'trash_files', fids: [cid] }
+      );
+      return;
+    }
+
+    // Determine if THIS folder itself is a show directory (contains Season subdirs, or {tmdb-id}, or direct videos when not a top category container)
+    const isKnownCategoryRoot =
+      relDepth === 0 &&
+      (cid === libRootCid ||
+        [
+          params.categoryDirs.movie,
+          params.categoryDirs.tv,
+          params.categoryDirs.anime,
+          params.categoryDirs.documentary,
+        ]
+          .filter(Boolean)
+          .some((c) => c.toLowerCase() === folderName.toLowerCase()));
+
+    const hasSeasonSubdir = dirs.some((d) => SEASON_FOLDER_RE.test(d.name));
+    const hasTmdbTag = /\{tmdb-\d+\}/i.test(folderName);
+    const nonJunkSubDirs = dirs.filter((d) => !isScrapedJunkDir(d.name));
+    const looksLikeShowDir =
+      !isKnownCategoryRoot &&
+      cid !== libRootCid &&
+      cid !== '0' &&
+      (hasTmdbTag ||
+        hasSeasonSubdir ||
+        (videos.length > 0 && nonJunkSubDirs.length === 0 && parentCid !== '' && relDepth > 0));
+
+    if (looksLikeShowDir) {
+      await auditShowFolder(cid, parentCid || '0', folderName, fullPathSegs, listed.items);
+      return;
+    }
+
+    // Handle loose videos dropped directly inside a scanned container (e.g., user picked an unorganized movie folder)
+    if (videos.length > 0) {
+      scannedVideos += videos.length;
+      for (const vid of videos) {
+        const ext = vid.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+        let bestSub: Subscription | null = null;
+        let bestEval: ReturnType<typeof evaluateMatchAndNaming> | null = null;
+        for (const s of params.subs) {
+          const ev = evaluateMatchAndNaming({
+            subTitle: s.official || s.title,
+            alias: s.alias,
+            subYear: s.year,
+            tmdbId: s.tmdb_id,
+            mediaType: s.media_type,
+            genres: s.genres,
+            region: s.region,
+            categoryOverride: s.category_override,
+            overview: s.overview,
+            categoryDirs: params.categoryDirs,
+            note: vid.name,
+            fileNameOnly: vid.name,
+            seasonMap: s.season_map,
+            ext: ext.replace(/^\./, ''),
+            customReplaceRules: params.customReplaceRules,
+          });
+          if (ev.verdict !== 'rejected' && ev.score >= 0.68 && (!bestEval || ev.score > bestEval.score)) {
+            bestSub = s;
+            bestEval = ev;
+          }
+        }
+
+        let targetSegments: string[] = [];
+        let finalName = vid.name;
+        let matchedLabel = '';
+
+        if (bestSub && bestEval) {
+          const c = classifyMediaCategory({
+            mediaType: bestSub.media_type,
+            genres: bestSub.genres,
+            region: bestSub.region,
+            categoryDirs: params.categoryDirs,
+            categoryOverride: bestSub.category_override,
+            title: bestSub.official || bestSub.title,
+            alias: bestSub.alias,
+            overview: bestSub.overview,
+          });
+          const t = bestSub.official || bestSub.title;
+          const sd = `${t}${bestSub.year ? ` (${bestSub.year})` : ''}${bestSub.tmdb_id ? ` {tmdb-${bestSub.tmdb_id}}` : ''}`;
+          targetSegments = [c.categoryFolder, c.subCategory, sd];
+          if (bestEval.season_dir) targetSegments.push(bestEval.season_dir);
+          finalName = bestEval.formatted_file;
+          matchedLabel = `订阅 #${bestSub.id}`;
+        } else {
+          const ym = vid.name.match(/(?:^|[^\d])(19[5-9]\d|20[0-3]\d)(?![\dxXpPkKmMgG])/);
+          const isEp = /S\d{1,2}\s*E\d{1,3}|第\s*\d+\s*[集话]|EP\s*\d{1,3}/i.test(vid.name);
+          const hit = await lookupTmdbSearchSmart(vid.name, ym ? ym[1] : '', isEp);
+          if (hit) {
+            const ev = evaluateMatchAndNaming({
+              subTitle: hit.title,
+              alias: hit.original_title || '',
+              subYear: hit.year,
+              tmdbId: hit.tmdb_id,
+              mediaType: hit.media_type,
+              genres: hit.genres,
+              region: hit.region,
+              overview: hit.overview,
+              categoryDirs: params.categoryDirs,
+              note: vid.name,
+              fileNameOnly: vid.name,
+              seasonMap: hit.season_map,
+              ext: ext.replace(/^\./, ''),
+              customReplaceRules: params.customReplaceRules,
+            });
+            const c = classifyMediaCategory({
+              mediaType: hit.media_type,
+              genres: hit.genres,
+              region: hit.region,
+              categoryDirs: params.categoryDirs,
+              title: hit.title,
+              alias: hit.original_title,
+              overview: hit.overview,
+            });
+            const sd = `${hit.title}${hit.year ? ` (${hit.year})` : ''} {tmdb-${hit.tmdb_id}}`;
+            targetSegments = [c.categoryFolder, c.subCategory, sd];
+            if (ev.season_dir) targetSegments.push(ev.season_dir);
+            finalName = ev.formatted_file;
+            matchedLabel = `TMDB #${hit.tmdb_id}`;
+          }
+        }
+
+        if (targetSegments.length > 0) {
+          const vStem = vid.name.replace(VIDEO_EXT_RE, '').toLowerCase();
+          const sibSubs = subsFiles.filter((s) => {
+            const { stem } = extractSubtitleLangAndExt(s.name);
+            return stem.toLowerCase() === vStem || stem.toLowerCase().startsWith(`${vStem}.`);
+          });
+          const fStem = finalName.replace(/\.[A-Za-z0-9]{2,5}$/, '');
+          const renames: Array<{ fid: string; newName: string }> = [];
+          if (finalName !== vid.name) renames.push({ fid: vid.fid, newName: finalName });
+          for (const sf of sibSubs) {
+            const { suffix } = extractSubtitleLangAndExt(sf.name);
+            const ns = `${fStem}${suffix}`;
+            if (ns !== sf.name) renames.push({ fid: sf.fid, newName: ns });
+          }
+          addIssue(
+            {
+              kind: 'loose_video_archive',
+              severity: 'medium',
+              title: vid.name,
+              currentPath: `/${[...fullPathSegs, vid.name].join('/')}`,
+              targetPath: `/${[...libRootSegs, ...targetSegments, finalName].join('/')}`,
+              actionLabel: '归整入库',
+              reason: `目录内散落视频（${matchedLabel}），可规范改名并归档至对应分类目录`,
+              selectedByDefault: true,
+            },
+            {
+              op: 'route_video_to_sub',
+              fids: [vid.fid, ...sibSubs.map((s) => s.fid)],
+              parentCid: cid,
+              renames,
+              targetSegments,
+            }
+          );
+        }
+      }
+    }
+
+    // Check duplicate (1) sibling directories at this level
+    const dupSkip = new Set<string>();
+    for (const d of dirs) {
+      const { base, isDup } = stripDuplicateSuffix(d.name);
+      if (!isDup) continue;
+      const canonical = findMatching115Dir(
+        dirs.filter((x) => x.fid !== d.fid && !stripDuplicateSuffix(x.name).isDup),
+        base
+      );
+      dupSkip.add(d.fid);
+      addIssue(
+        {
+          kind: 'duplicate_dir',
+          severity: 'high',
+          title: d.name,
+          currentPath: `/${[...fullPathSegs, d.name].join('/')}`,
+          targetPath: canonical
+            ? `合并至 /${[...fullPathSegs, canonical.name].join('/')}`
+            : `重命名为 /${[...fullPathSegs, base].join('/')}`,
+          actionLabel: canonical ? '合并重复目录' : '去除 (1) 后缀',
+          reason: canonical
+            ? `检测到与「${canonical.name}」重复的 (1) 目录，可合并内容并清理空目录`
+            : `检测到孤立 (1) 后缀目录，可去掉后缀恢复规范目录名`,
+          selectedByDefault: true,
+        },
+        {
+          op: 'merge_dup_dir',
+          srcCid: d.fid,
+          parentCid: cid,
+          dstCid: canonical?.fid,
+          cleanName: base,
+        }
+      );
+    }
+
+    // Recurse into non-duplicate child directories
+    for (const d of dirs) {
+      if (rateLimitErr || scannedDirs >= MAX_DIRS) break;
+      if (dupSkip.has(d.fid) || isScrapedJunkDir(d.name)) continue;
+      await scanContainer(d.fid, cid, [...fullPathSegs, d.name], relDepth + 1);
+    }
+  };
+
+  for (const root of effectiveRoots) {
+    if (rateLimitErr || scannedDirs >= MAX_DIRS) break;
+    const rootSegs = splitCloudPathSegments(root.path);
+    await scanContainer(root.cid, '', rootSegs, 0);
+  }
+
+  // On default full scan, also check stagingCid for leftover pure-junk folders / empty dirs
+  const stgCid = String(params.stagingCid || '').trim();
+  if (
+    isDefaultFullScan &&
+    !rateLimitErr &&
+    stgCid &&
+    stgCid !== '0' &&
+    stgCid !== libRootCid &&
+    !visitedCids.has(stgCid)
+  ) {
+    const protNorms = (params.protectedStagingFolders || [])
+      .map((n) => normalizeText(n))
+      .filter((n) => n.length >= 2);
+    const stgList = await list115AllFilesReal(params.cookie, stgCid, 400);
+    if (stgList.ok) {
+      const stgBase = params.stagingPath || '/中转待整理';
+      for (const item of stgList.items) {
+        if (rateLimitErr || scannedDirs >= MAX_DIRS) break;
+        if (item.isDir) {
+          const rxM = item.name.match(CS_RX_FOLDER_RE);
+          if (rxM && Date.now() - Number(rxM[1]) < 3 * 60_000) continue;
+          const norm = normalizeText(item.name);
+          if (protNorms.some((pn) => norm.includes(pn) || pn.includes(norm))) continue;
+          if (isScrapedJunkDir(item.name)) {
+            addIssue(
+              {
+                kind: 'empty_or_junk',
+                severity: 'low',
+                title: item.name,
+                currentPath: `${stgBase}/${item.name}`,
+                targetPath: '移入 115 回收站',
+                actionLabel: '清理中转残留',
+                reason: '中转目录内遗留的刮削辅助目录',
+                selectedByDefault: true,
+              },
+              { op: 'trash_files', fids: [item.fid] }
+            );
+            continue;
+          }
+          const subL = await list115AllFilesReal(params.cookie, item.fid, 100);
+          if (subL.rateLimited) {
+            rateLimitErr = subL.error || '115 触发频率保护';
+            break;
+          }
+          if (!subL.ok) continue;
+          if (subL.items.length === 0) {
+            addIssue(
+              {
+                kind: 'empty_or_junk',
+                severity: 'low',
+                title: item.name,
+                currentPath: `${stgBase}/${item.name}`,
+                targetPath: '移入 115 回收站',
+                actionLabel: '清理中转空目录',
+                reason: '中转目录内遗留的空文件夹',
+                selectedByDefault: true,
+              },
+              { op: 'trash_files', fids: [item.fid] }
+            );
+          } else {
+            const onlyJunk = subL.items.every((x) =>
+              x.isDir ? isScrapedJunkDir(x.name) : isScrapedJunkFile(x.name)
+            );
+            if (onlyJunk) {
+              addIssue(
+                {
+                  kind: 'empty_or_junk',
+                  severity: 'low',
+                  title: item.name,
+                  currentPath: `${stgBase}/${item.name}`,
+                  targetPath: '移入 115 回收站',
+                  actionLabel: '清理中转刮削残留',
+                  reason: `中转目录内该文件夹仅剩 ${subL.items.length} 项 .nfo/图片等刮削残留（无视频与字幕）`,
+                  selectedByDefault: true,
+                },
+                { op: 'trash_files', fids: [item.fid] }
+              );
+            }
+          }
+        } else if (isScrapedJunkFile(item.name)) {
+          addIssue(
+            {
+              kind: 'empty_or_junk',
+              severity: 'low',
+              title: item.name,
+              currentPath: `${stgBase}/${item.name}`,
+              targetPath: '移入 115 回收站',
+              actionLabel: '清理中转刮削文件',
+              reason: '中转根目录遗留的 .nfo/海报/文本等刮削残留文件',
+              selectedByDefault: true,
+            },
+            { op: 'trash_files', fids: [item.fid] }
+          );
+        }
+      }
+    }
+  }
+
+  const msg = rateLimitErr
+    ? `扫描中途触发 115 频率保护（已扫描 ${scannedDirs} 个目录 / ${scannedShows} 部作品，发现 ${items.length} 项待矫正）：${rateLimitErr}`
+    : items.length === 0
+      ? `扫描完成：共检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，未发现需要矫正的异常残留`
+      : `扫描完成：检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，共检出 ${items.length} 项待核验矫正条目`;
+
+  return {
+    ok: !rateLimitErr || items.length > 0 || scannedDirs > 0,
+    scannedRoots: effectiveRoots,
+    scannedDirs,
+    scannedShows,
+    scannedVideos,
+    rateLimited: Boolean(rateLimitErr),
+    items,
+    plans,
+    msg,
+  };
+}
+
+/**
+ * Executes user-approved rectification items from a prior scan115LibraryAuditReal preview.
+ */
+export async function apply115LibraryRectifyReal(params: {
+  cookie: string;
+  libraryRootCid: string;
+  selectedItems: Array<{ id: string; title: string; plan: LibraryRectifyExecPlan }>;
+}): Promise<{
+  ok: boolean;
+  totalSelected: number;
+  succeeded: number;
+  failed: number;
+  results: Array<{ id: string; ok: boolean; msg: string }>;
+  msg: string;
+}> {
+  if (!params.cookie.trim()) {
+    return {
+      ok: false,
+      totalSelected: params.selectedItems.length,
+      succeeded: 0,
+      failed: params.selectedItems.length,
+      results: [],
+      msg: '未登录 115 网盘',
+    };
+  }
+
+  const libRootCid = String(params.libraryRootCid || '0').trim() || '0';
+  const results: Array<{ id: string; ok: boolean; msg: string }> = [];
+  const candidateEmptyParents = new Set<string>();
+  const batchTrashFids: Array<{ id: string; fids: string[] }> = [];
+  let succeeded = 0;
+  let failed = 0;
+  let rateLimitErr = '';
+
+  const mergeFolderRecursive = async (srcCid: string, dstCid: string, depth: number): Promise<{ ok: boolean; error?: string }> => {
+    if (depth > 4 || srcCid === dstCid) return { ok: true };
+    const srcList = await list115AllFilesReal(params.cookie, srcCid, 500);
+    if (!srcList.ok) return { ok: false, error: srcList.error };
+    const dstList = await list115AllFilesReal(params.cookie, dstCid, 500);
+    if (!dstList.ok) return { ok: false, error: dstList.error };
+
+    const dstDirs = dstList.items.filter((x) => x.isDir);
+    const dstFiles = new Set(dstList.items.filter((x) => !x.isDir).map((x) => x.name.trim().toLowerCase()));
+    const filesToMove: string[] = [];
+
+    for (const item of srcList.items) {
+      if (item.isDir) {
+        const cleanName = stripDuplicateSuffix(item.name).base;
+        const matchDst = findMatching115Dir(dstDirs, cleanName);
+        if (matchDst) {
+          const subM = await mergeFolderRecursive(item.fid, matchDst.fid, depth + 1);
+          if (!subM.ok) return subM;
+          const chk = await list115FilesReal(params.cookie, item.fid, 5);
+          if (chk.ok && chk.items.length === 0) await delete115Real(params.cookie, [item.fid]);
+        } else {
+          if (cleanName !== item.name) {
+            await rename115Real(params.cookie, item.fid, cleanName, srcCid);
+          }
+          const mv = await move115Real(params.cookie, [item.fid], dstCid);
+          if (!mv.ok) return { ok: false, error: mv.error };
+        }
+      } else if (!dstFiles.has(item.name.trim().toLowerCase())) {
+        filesToMove.push(item.fid);
+      }
+    }
+
+    if (filesToMove.length > 0) {
+      const mv = await move115Real(params.cookie, filesToMove, dstCid);
+      if (!mv.ok) return { ok: false, error: mv.error };
+    }
+    return { ok: true };
+  };
+
+  for (const entry of params.selectedItems) {
+    if (rateLimitErr) {
+      failed += 1;
+      results.push({ id: entry.id, ok: false, msg: `因 115 限流暂停未执行：${rateLimitErr}` });
+      continue;
+    }
+
+    const plan = entry.plan;
+    if (plan.op === 'trash_files') {
+      batchTrashFids.push({ id: entry.id, fids: plan.fids });
+      continue;
+    }
+
+    if (plan.op === 'move_or_merge_dir') {
+      const ensured = await ensure115PathReal(params.cookie, libRootCid, plan.targetSubCatSegments);
+      if (!ensured.ok || !ensured.cid) {
+        if (ensured.error?.includes('频率保护')) rateLimitErr = ensured.error;
+        failed += 1;
+        results.push({ id: entry.id, ok: false, msg: `创建目标分区失败：${ensured.error}` });
+        continue;
+      }
+      const targetSubCatCid = ensured.cid;
+      if (plan.parentCid === targetSubCatCid) {
+        const rn = await rename115Real(params.cookie, plan.fid, plan.canonicalShowDir, plan.parentCid);
+        if (rn.ok) {
+          succeeded += 1;
+          results.push({ id: entry.id, ok: true, msg: `已重命名为「${plan.canonicalShowDir}」` });
+        } else {
+          if (rn.rateLimited) rateLimitErr = rn.error || '115 触发频率保护';
+          failed += 1;
+          results.push({ id: entry.id, ok: false, msg: rn.error || '重命名失败' });
+        }
+        continue;
+      }
+
+      const dstSubList = await list115AllFilesReal(params.cookie, targetSubCatCid, 500);
+      if (!dstSubList.ok) {
+        if (dstSubList.rateLimited) rateLimitErr = dstSubList.error || '115 触发频率保护';
+        failed += 1;
+        results.push({ id: entry.id, ok: false, msg: dstSubList.error || '读取目标分区失败' });
+        continue;
+      }
+      const existingShowDir = findMatching115Dir(
+        dstSubList.items.filter((x) => x.isDir && x.fid !== plan.fid),
+        plan.canonicalShowDir
+      );
+
+      if (existingShowDir) {
+        const merged = await mergeFolderRecursive(plan.fid, existingShowDir.fid, 0);
+        if (merged.ok) {
+          const chk = await list115FilesReal(params.cookie, plan.fid, 5);
+          if (chk.ok && chk.items.length === 0) {
+            await delete115Real(params.cookie, [plan.fid]);
+          }
+          if (plan.parentCid && plan.parentCid !== libRootCid && plan.parentCid !== '0') {
+            candidateEmptyParents.add(plan.parentCid);
+          }
+          succeeded += 1;
+          results.push({
+            id: entry.id,
+            ok: true,
+            msg: `目标分区已有同名目录，已安全合并至「${plan.targetSubCatSegments.join('/')}/${existingShowDir.name}」`,
+          });
+        } else {
+          failed += 1;
+          results.push({ id: entry.id, ok: false, msg: merged.error || '合并目录失败' });
+        }
+      } else {
+        if (plan.currentName !== plan.canonicalShowDir) {
+          const rn = await rename115Real(params.cookie, plan.fid, plan.canonicalShowDir, plan.parentCid);
+          if (!rn.ok && rn.rateLimited) {
+            rateLimitErr = rn.error || '115 触发频率保护';
+            failed += 1;
+            results.push({ id: entry.id, ok: false, msg: rateLimitErr });
+            continue;
+          }
+        }
+        const mv = await move115Real(params.cookie, [plan.fid], targetSubCatCid);
+        if (mv.ok) {
+          if (plan.parentCid && plan.parentCid !== libRootCid && plan.parentCid !== '0') {
+            candidateEmptyParents.add(plan.parentCid);
+          }
+          succeeded += 1;
+          results.push({
+            id: entry.id,
+            ok: true,
+            msg: `已迁移至「${plan.targetSubCatSegments.join('/')}/${plan.canonicalShowDir}」`,
+          });
+        } else {
+          if (mv.rateLimited) rateLimitErr = mv.error || '115 触发频率保护';
+          failed += 1;
+          results.push({ id: entry.id, ok: false, msg: mv.error || '迁移目录失败' });
+        }
+      }
+      continue;
+    }
+
+    if (plan.op === 'merge_dup_dir') {
+      if (plan.dstCid) {
+        const merged = await mergeFolderRecursive(plan.srcCid, plan.dstCid, 0);
+        if (merged.ok) {
+          const chk = await list115FilesReal(params.cookie, plan.srcCid, 5);
+          if (chk.ok && chk.items.length === 0) await delete115Real(params.cookie, [plan.srcCid]);
+          succeeded += 1;
+          results.push({ id: entry.id, ok: true, msg: '已合并重复 (1) 目录并清理空目录' });
+        } else {
+          failed += 1;
+          results.push({ id: entry.id, ok: false, msg: merged.error || '合并重复目录失败' });
+        }
+      } else {
+        const rn = await rename115Real(params.cookie, plan.srcCid, plan.cleanName, plan.parentCid);
+        if (rn.ok) {
+          succeeded += 1;
+          results.push({ id: entry.id, ok: true, msg: `已重命名为「${plan.cleanName}」` });
+        } else {
+          if (rn.rateLimited) rateLimitErr = rn.error || '115 触发频率保护';
+          failed += 1;
+          results.push({ id: entry.id, ok: false, msg: rn.error || '重命名失败' });
+        }
+      }
+      continue;
+    }
+
+    if (plan.op === 'route_video_to_sub') {
+      const ensured = await ensure115PathReal(params.cookie, libRootCid, plan.targetSegments);
+      if (!ensured.ok || !ensured.cid) {
+        failed += 1;
+        results.push({ id: entry.id, ok: false, msg: `创建目标目录失败：${ensured.error}` });
+        continue;
+      }
+      if (plan.renames.length > 0) {
+        const rn = await batchRename115Real(params.cookie, plan.renames, plan.parentCid);
+        if (!rn.ok && rn.rateLimited) {
+          rateLimitErr = rn.error || '115 触发频率保护';
+          failed += 1;
+          results.push({ id: entry.id, ok: false, msg: rateLimitErr });
+          continue;
+        }
+      }
+      const mv = await move115Real(params.cookie, plan.fids, ensured.cid);
+      if (mv.ok) {
+        succeeded += 1;
+        results.push({ id: entry.id, ok: true, msg: `已迁移至「${plan.targetSegments.join('/')}」` });
+      } else {
+        if (mv.rateLimited) rateLimitErr = mv.error || '115 触发频率保护';
+        failed += 1;
+        results.push({ id: entry.id, ok: false, msg: mv.error || '迁移文件失败' });
+      }
+    }
+  }
+
+  // Batch delete all selected trash_files items in chunks of 40
+  if (batchTrashFids.length > 0 && !rateLimitErr) {
+    const allFids = [...new Set(batchTrashFids.flatMap((x) => x.fids))];
+    const delRes = await delete115Real(params.cookie, allFids);
+    for (const item of batchTrashFids) {
+      if (delRes.ok) {
+        succeeded += 1;
+        results.push({ id: item.id, ok: true, msg: '已移入 115 回收站' });
+      } else {
+        failed += 1;
+        results.push({ id: item.id, ok: false, msg: delRes.error || '移入回收站失败' });
+      }
+    }
+  } else if (batchTrashFids.length > 0 && rateLimitErr) {
+    for (const item of batchTrashFids) {
+      failed += 1;
+      results.push({ id: item.id, ok: false, msg: `因 115 限流暂停未执行：${rateLimitErr}` });
+    }
+  }
+
+  // Clean emptied source subcategory folders if all shows moved out
+  if (candidateEmptyParents.size > 0 && !rateLimitErr) {
+    const emptyParents: string[] = [];
+    for (const pCid of candidateEmptyParents) {
+      const chk = await list115FilesReal(params.cookie, pCid, 5);
+      if (chk.rateLimited) break;
+      if (chk.ok && chk.items.length === 0) emptyParents.push(pCid);
+    }
+    if (emptyParents.length > 0) {
+      await delete115Real(params.cookie, emptyParents);
+    }
+  }
+
+  clear115DirCache();
+
+  return {
+    ok: failed === 0 || succeeded > 0,
+    totalSelected: params.selectedItems.length,
+    succeeded,
+    failed,
+    results,
+    msg: `媒体库矫正执行完成：成功 ${succeeded} 项${failed > 0 ? `，失败 ${failed} 项` : ''}`,
   };
 }
 

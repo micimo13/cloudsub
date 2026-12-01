@@ -460,6 +460,55 @@ export interface EmbyLibraryViewInfo {
   isDemo?: boolean;
 }
 
+export interface LibraryRectifyTargetRoot {
+  cid: string;
+  path: string;
+}
+
+export type LibraryRectifyKind =
+  | 'misclassified_dir'
+  | 'duplicate_dir'
+  | 'mixed_wrong_video'
+  | 'duplicate_episode'
+  | 'loose_video_archive'
+  | 'empty_or_junk';
+
+export interface LibraryRectifyItem {
+  id: string;
+  kind: LibraryRectifyKind;
+  severity: 'high' | 'medium' | 'low';
+  title: string;
+  currentPath: string;
+  targetPath: string;
+  actionLabel: string;
+  reason: string;
+  selectedByDefault: boolean;
+  fileCount?: number;
+}
+
+export interface LibraryRectifyScanResult {
+  ok: boolean;
+  scanId: string;
+  scannedRoots: LibraryRectifyTargetRoot[];
+  scannedDirs: number;
+  scannedShows: number;
+  scannedVideos: number;
+  rateLimited?: boolean;
+  items: LibraryRectifyItem[];
+  msg: string;
+}
+
+export interface LibraryRectifyApplyResult {
+  ok: boolean;
+  totalSelected: number;
+  succeeded: number;
+  failed: number;
+  strmSynced: boolean;
+  embyRefreshed: boolean;
+  results: Array<{ id: string; ok: boolean; msg: string }>;
+  msg: string;
+}
+
 export interface AppStatePayload {
   cfg: SafeConfig;
   subs: Subscription[];

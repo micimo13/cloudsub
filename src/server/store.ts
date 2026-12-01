@@ -12,6 +12,10 @@ import type {
   IngestedItem,
   JobStatusItem,
   LibraryItem,
+  LibraryRectifyApplyResult,
+  LibraryRectifyItem,
+  LibraryRectifyScanResult,
+  LibraryRectifyTargetRoot,
   LogEntry,
   LogLevel,
   MediaCategory,
@@ -26,6 +30,7 @@ import type {
 } from '../types/cloudsub.ts';
 import { CloudSubDatabase } from './db.ts';
 import {
+  apply115LibraryRectifyReal,
   archive115StagingReal,
   callLlmReal,
   checkEmbyConnectionReal,
@@ -36,16 +41,19 @@ import {
   fetchTmdbDetail,
   get115RateLimitState,
   getAliRateLimitState,
+  hasActive115Receive,
   list115FilesReal,
   merge115DuplicateFoldersReal,
   receiveAndArchive115Real,
   refreshAliTokenReal,
+  scan115LibraryAuditReal,
   searchPanSouReal,
   searchTmdb,
   set115AlertHook,
   setAliAlertHook,
   triggerEmbyRefreshReal,
   validateServiceUrl,
+  type LibraryRectifyExecPlan,
 } from './drivers.ts';
 import {
   classifyMediaCategory,
@@ -230,6 +238,15 @@ export class CloudSubStore {
       { cid: 'ali_dir_staging', name: '自动清理暂存区', count: 1 },
     ],
   };
+
+  private rectifyScanCache = new Map<
+    string,
+    {
+      createdAt: number;
+      items: LibraryRectifyItem[];
+      plans: Record<string, LibraryRectifyExecPlan>;
+    }
+  >();
 
   constructor() {
     const t = nowSec();
@@ -1138,6 +1155,15 @@ export class CloudSubStore {
         last_run_at: t - 1500,
         last_status: 'ok',
         last_summary: '已清理 2 个归档后残留的 115 空目录及过期阿里秒传暂存',
+      },
+      {
+        key: 'staging_auto',
+        name: '中转暂存自动整理',
+        interval_label: '每 10 分钟',
+        enabled: true,
+        last_run_at: 0,
+        last_status: 'ok',
+        last_summary: '定时扫描 115 中转暂存目录，自动识别归档手动放入的影视并清理刮削残留',
       },
       {
         key: 'strm_sync',
@@ -3333,18 +3359,84 @@ export class CloudSubStore {
     return res;
   }
 
-  async archiveStaging115(dry: boolean) {
+  async archiveStaging115(dry: boolean, opts?: { auto?: boolean }) {
+    const isAuto = Boolean(opts?.auto);
+    const stagingCid = String(this.cfg.cdir_cid || '').trim();
+    const libRootCid = String(this.cfg.library_root_cid || '').trim();
+
+    if (isAuto) {
+      if (!this.secrets.cookie115.trim()) {
+        return {
+          ok: true,
+          dry,
+          scannedVideos: 0,
+          matchedCount: 0,
+          archivedCount: 0,
+          unmatchedCount: 0,
+          strmGenerated: 0,
+          junkCleaned: 0,
+          renamedFiles: [] as Array<{ oldName: string; newName: string }>,
+          archivedTitles: [] as string[],
+          preview: [] as Array<{ fileName: string; targetPath: string; finalName: string; matchedBy: string }>,
+          msg: '未登录 115 网盘，跳过中转自动整理',
+        };
+      }
+      if (!stagingCid || stagingCid === '0' || (libRootCid && stagingCid === libRootCid)) {
+        return {
+          ok: true,
+          dry,
+          scannedVideos: 0,
+          matchedCount: 0,
+          archivedCount: 0,
+          unmatchedCount: 0,
+          strmGenerated: 0,
+          junkCleaned: 0,
+          renamedFiles: [] as Array<{ oldName: string; newName: string }>,
+          archivedTitles: [] as string[],
+          preview: [] as Array<{ fileName: string; targetPath: string; finalName: string; matchedBy: string }>,
+          msg: '未配置独立 115 中转暂存目录（不可为根目录或与媒体库根目录相同），已跳过自动整理',
+        };
+      }
+      if (hasActive115Receive()) {
+        return {
+          ok: true,
+          dry,
+          scannedVideos: 0,
+          matchedCount: 0,
+          archivedCount: 0,
+          unmatchedCount: 0,
+          strmGenerated: 0,
+          junkCleaned: 0,
+          renamedFiles: [] as Array<{ oldName: string; newName: string }>,
+          archivedTitles: [] as string[],
+          preview: [] as Array<{ fileName: string; targetPath: string; finalName: string; matchedBy: string }>,
+          msg: '115 正在执行分享转存，已礼让跳过本次中转自动整理',
+        };
+      }
+    }
+
+    const protectedFolderNames: string[] = [];
+    for (const p of this.pending) {
+      if (p.state === 'wait' && p.from_staging) {
+        if (p.title) protectedFolderNames.push(p.title);
+        const rawMatch = p.note.match(/【同系列发现】([^（(]+)/);
+        if (rawMatch?.[1]) protectedFolderNames.push(rawMatch[1].trim());
+      }
+    }
+
     const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
     const res = await archive115StagingReal({
       cookie: this.secrets.cookie115,
-      stagingCid: this.cfg.cdir_cid || '0',
-      libraryRootCid: this.cfg.library_root_cid || '0',
+      stagingCid: stagingCid || '0',
+      libraryRootCid: libRootCid || '0',
       subs: this.subs,
       categoryDirs: this.cfg.category_dirs,
       tmdbBase: this.cfg.tmdb_base,
       tmdbApiKey: this.secrets.tmdb_api_key,
       customReplaceRules: parsedRules.rows,
       upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+      protectedFolderNames,
+      skipRecentRxMinutes: isAuto ? 3 : 0,
       dry,
       strmConfig: {
         enable: this.cfg.strm_enable,
@@ -3353,22 +3445,215 @@ export class CloudSubStore {
         secret: this.secrets.strm_secret,
       },
     });
-    this.addLog(res.ok ? 'INFO' : 'WARN', dry ? '存量归档演练' : '存量分类归档', res.msg);
-    if (
-      !dry &&
-      res.ok &&
-      res.archivedCount > 0 &&
-      this.cfg.emby_auto_refresh &&
-      this.cfg.emby_url &&
-      this.secrets.emby_api_key
-    ) {
-      await triggerEmbyRefreshReal({
-        embyUrl: this.cfg.emby_url,
-        apiKey: this.secrets.emby_api_key,
-      });
+
+    const quietEmptyAuto = isAuto && res.ok && res.scannedVideos === 0 && (res.junkCleaned || 0) === 0;
+    if (!quietEmptyAuto) {
+      this.addLog(
+        res.ok ? 'INFO' : 'WARN',
+        dry ? '存量归档演练' : isAuto ? '中转自动整理' : '存量分类归档',
+        res.msg
+      );
     }
+
+    if (!dry && res.ok && res.archivedCount > 0) {
+      let embyRefreshed = false;
+      if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
+        const embyRes = await triggerEmbyRefreshReal({
+          embyUrl: this.cfg.emby_url,
+          apiKey: this.secrets.emby_api_key,
+        });
+        embyRefreshed = Boolean(embyRes.ok);
+      }
+
+      if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
+        const titleList = (res.archivedTitles || []).slice(0, 4);
+        const titleLabel =
+          titleList.length > 0
+            ? titleList.map((t) => `《${t}》`).join('、') +
+              ((res.archivedTitles || []).length > 4 ? ` 等 ${res.archivedTitles.length} 部` : '')
+            : `${res.archivedCount} 个视频`;
+        const hasSeriesPattern = (res.renamedFiles || []).some((f) => /S\d{2}E\d{2,4}/i.test(f.newName));
+        const epInfo = summarizeArchivedEpisodes({
+          mediaType: hasSeriesPattern ? 'tv' : 'movie',
+          renamedFiles: res.renamedFiles || [],
+        });
+        const epLabel = epInfo.count > 0 ? epInfo.summary : `共 ${res.archivedCount} 个视频`;
+        const fields: Array<{ label: string; value: string; icon?: string; highlight?: boolean }> = [
+          { label: '归档作品', value: titleLabel, icon: '🎬', highlight: true },
+          { label: '本次入库', value: epLabel, icon: '🎞️', highlight: true },
+        ];
+        if (res.strmGenerated > 0) {
+          fields.push({ label: 'STRM 生成', value: `${res.strmGenerated} 个 302 播放入口`, icon: '⚡' });
+        }
+        if ((res.junkCleaned || 0) > 0) {
+          fields.push({ label: '顺带清理', value: `移出残留刮削文件 ${res.junkCleaned} 项`, icon: '🧹' });
+        }
+        if (embyRefreshed) {
+          fields.push({ label: 'Emby 刷新', value: '已触发媒体库刷新', icon: '📺' });
+        }
+        void this.sendWecomNotice({
+          kind: 'archive',
+          badge: isAuto ? '中转自动整理' : '存量归档',
+          title: `中转目录自动归档 ${res.archivedCount} 个视频`,
+          subtitle: `${titleLabel} · ${epLabel}`,
+          jumpUrl: this.cfg.public_url,
+          btnText: '查看入库记录',
+          fields,
+          detailItems: epInfo.items,
+          footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · CloudSub`,
+        });
+      }
+    }
+
     this.persist();
     return res;
+  }
+
+  async scanLibraryRectify115(
+    targetRoots?: LibraryRectifyTargetRoot[]
+  ): Promise<LibraryRectifyScanResult> {
+    const protectedStagingFolders: string[] = [];
+    for (const p of this.pending) {
+      if (p.state === 'wait' && p.from_staging) {
+        if (p.title) protectedStagingFolders.push(p.title);
+        const rawMatch = p.note.match(/【同系列发现】([^（(]+)/);
+        if (rawMatch?.[1]) protectedStagingFolders.push(rawMatch[1].trim());
+      }
+    }
+
+    const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
+    const res = await scan115LibraryAuditReal({
+      cookie: this.secrets.cookie115,
+      libraryRootCid: this.cfg.library_root_cid || '0',
+      libraryRootPath: this.cfg.library_root_path || '/媒体库',
+      stagingCid: this.cfg.cdir_cid || '',
+      stagingPath: this.cfg.cdir_path || '/中转待整理',
+      targetRoots,
+      subs: this.subs,
+      categoryDirs: this.cfg.category_dirs,
+      tmdbBase: this.cfg.tmdb_base,
+      tmdbApiKey: this.secrets.tmdb_api_key,
+      customReplaceRules: parsedRules.rows,
+      protectedStagingFolders,
+    });
+
+    const scanId = `scan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    if (res.ok) {
+      this.rectifyScanCache.set(scanId, {
+        createdAt: Date.now(),
+        items: res.items,
+        plans: res.plans,
+      });
+      // Keep only the 3 most recent scan caches
+      if (this.rectifyScanCache.size > 3) {
+        const oldestKey = [...this.rectifyScanCache.entries()].sort(
+          (a, b) => a[1].createdAt - b[1].createdAt
+        )[0]?.[0];
+        if (oldestKey) this.rectifyScanCache.delete(oldestKey);
+      }
+    }
+
+    this.addLog(res.ok ? 'INFO' : 'WARN', '媒体库扫描矫正', res.msg);
+    this.persist();
+    return {
+      ok: res.ok,
+      scanId,
+      scannedRoots: res.scannedRoots,
+      scannedDirs: res.scannedDirs,
+      scannedShows: res.scannedShows,
+      scannedVideos: res.scannedVideos,
+      rateLimited: res.rateLimited,
+      items: res.items,
+      msg: res.msg,
+    };
+  }
+
+  async applyLibraryRectify115(
+    scanId: string,
+    itemIds: string[]
+  ): Promise<LibraryRectifyApplyResult> {
+    const cached = this.rectifyScanCache.get(scanId);
+    if (!cached) {
+      return {
+        ok: false,
+        totalSelected: 0,
+        succeeded: 0,
+        failed: 0,
+        strmSynced: false,
+        embyRefreshed: false,
+        results: [],
+        msg: '本次扫描缓存已过期或不存在，请先重新执行一次「扫描媒体库」',
+      };
+    }
+
+    const uniqIds = [...new Set((itemIds || []).map((x) => String(x || '').trim()).filter(Boolean))];
+    const selectedItems: Array<{ id: string; title: string; plan: LibraryRectifyExecPlan }> = [];
+    for (const id of uniqIds) {
+      const plan = cached.plans[id];
+      const meta = cached.items.find((x) => x.id === id);
+      if (plan && meta) {
+        selectedItems.push({ id, title: meta.title, plan });
+      }
+    }
+
+    if (selectedItems.length === 0) {
+      return {
+        ok: false,
+        totalSelected: 0,
+        succeeded: 0,
+        failed: 0,
+        strmSynced: false,
+        embyRefreshed: false,
+        results: [],
+        msg: '未勾选任何可执行的矫正条目',
+      };
+    }
+
+    const execRes = await apply115LibraryRectifyReal({
+      cookie: this.secrets.cookie115,
+      libraryRootCid: this.cfg.library_root_cid || '0',
+      selectedItems,
+    });
+
+    // Remove succeeded items from cache so they cannot be double-executed
+    const doneIds = new Set(execRes.results.filter((r) => r.ok).map((r) => r.id));
+    for (const id of doneIds) {
+      delete cached.plans[id];
+    }
+
+    let strmSynced = false;
+    let embyRefreshed = false;
+    if (execRes.succeeded > 0) {
+      if (this.cfg.strm_enable && this.secrets.cookie115.trim()) {
+        const strmRes = await this.syncStrmLibraryReal();
+        strmSynced = Boolean(strmRes.ok);
+      }
+      if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
+        const embyRes = await triggerEmbyRefreshReal({
+          embyUrl: this.cfg.emby_url,
+          apiKey: this.secrets.emby_api_key,
+        });
+        embyRefreshed = Boolean(embyRes.ok);
+      }
+    }
+
+    const extras: string[] = [];
+    if (strmSynced) extras.push('已同步更新本地 STRM');
+    if (embyRefreshed) extras.push('已触发 Emby 刷新');
+    const finalMsg = extras.length > 0 ? `${execRes.msg}（${extras.join('，')}）` : execRes.msg;
+
+    this.addLog(execRes.ok ? 'INFO' : 'WARN', '媒体库矫正执行', finalMsg);
+    this.persist();
+    return {
+      ok: execRes.ok,
+      totalSelected: execRes.totalSelected,
+      succeeded: execRes.succeeded,
+      failed: execRes.failed,
+      strmSynced,
+      embyRefreshed,
+      results: execRes.results,
+      msg: finalMsg,
+    };
   }
 
   async cleanAliTempNow(): Promise<{ ok: boolean; removed: number; msg: string }> {

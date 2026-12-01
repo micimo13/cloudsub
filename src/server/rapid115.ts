@@ -1499,17 +1499,12 @@ export async function aliShareRapidTransferTo115Real(params: {
       status: 'active',
       mediaType: params.mediaType,
       category: cls.category,
+      subCategory: cls.subCategory,
       hasCrossFormatCounterpart: params.hasCrossFormatCounterpart,
       counterpartYear: params.counterpartYear,
     },
-    allSubs: (params.allSubs || []).map((s) => ({
-      id: s.id,
-      title: s.official || s.title,
-      alias: s.alias,
-      year: s.year,
-      status: s.status,
-      mediaType: s.media_type,
-      category: classifyMediaCategory({
+    allSubs: (params.allSubs || []).map((s) => {
+      const sCls = classifyMediaCategory({
         mediaType: s.media_type,
         genres: s.genres,
         region: s.region,
@@ -1517,8 +1512,18 @@ export async function aliShareRapidTransferTo115Real(params: {
         title: s.official || s.title,
         alias: s.alias,
         overview: s.overview,
-      }).category,
-    })),
+      });
+      return {
+        id: s.id,
+        title: s.official || s.title,
+        alias: s.alias,
+        year: s.year,
+        status: s.status,
+        mediaType: s.media_type,
+        category: sCls.category,
+        subCategory: sCls.subCategory,
+      };
+    }),
     customReplaceRules: params.customReplaceRules,
   });
 

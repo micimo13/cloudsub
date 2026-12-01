@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CheckCircle2, FolderKanban, GitMerge, Play, Trash2, Wrench, XCircle } from 'lucide-react';
 import { apiRequest, formatDateTime } from '../lib/api';
 import type { ArchiveLedgerEntry, MatcherResult, MediaRegion, Subscription } from '../types/cloudsub';
+import { LibraryRectifyPanel } from './LibraryRectifyPanel';
 
 interface MatcherSandboxViewProps {
   subs: Subscription[];
@@ -316,6 +317,9 @@ export function MatcherSandboxView({ subs, onToast, onRefresh }: MatcherSandboxV
           </div>
         )}
       </div>
+
+      {/* 115 Library Scan, Multi-Path Manual Verification & Rectification */}
+      <LibraryRectifyPanel onToast={onToast} onRefresh={onRefresh} />
 
       {/* Archive Ledger & Direct Maintenance Ops */}
       <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
