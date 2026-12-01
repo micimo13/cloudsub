@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { checkHostSafety } from './netGuard.ts';
 import type {
   ArchiveLedgerEntry,
   AuditFinding,
@@ -180,22 +181,10 @@ export function isSafeExternalUrl(rawUrl: string): { ok: boolean; reason?: strin
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, reason: '仅允许 http/https 协议' };
     }
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '::1' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      /^127\./.test(host) ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^169\.254\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      /^0\./.test(host)
-    ) {
-      return { ok: false, reason: '拒绝访问内网、回环或云元数据地址' };
-    }
-    return { ok: true };
+    // Delegated to the shared guard: also unwraps IPv6 brackets (`[::1]`) and
+    // IPv4-mapped forms (`[::ffff:127.0.0.1]`), which the previous literal-prefix
+    // comparison let through.
+    return checkHostSafety(parsed.hostname, { allowLan: false });
   } catch {
     return { ok: false, reason: 'URL 格式无效' };
   }
@@ -5187,13 +5176,15 @@ export class CloudSubStore {
     subs: Subscription[];
     wordsReplaceText: string;
   } {
-    // Strictly sanitized backup: NEVER exports secrets, cookies, API keys, or tokens
+    // Strictly sanitized backup: NEVER exports secrets, cookies, API keys, or tokens,
+    // and never carries the "delete cloud copy when STRM vanishes" switch.
     return {
       version: 1,
       exported_at: new Date().toISOString(),
       cfg: {
         ...this.cfg,
         category_dirs: { ...this.cfg.category_dirs },
+        strm_delete_cloud_on_missing: false,
       },
       subs: this.subs.map((s) => ({ ...s, genres: [...s.genres], extra_list: [...s.extra_list] })),
       wordsReplaceText: this.wordsReplaceText,
@@ -5284,6 +5275,18 @@ export class CloudSubStore {
         if (typeof incomingCfg[k] === 'boolean') {
           (this.cfg as unknown as Record<string, unknown>)[k] = incomingCfg[k];
         }
+      }
+
+      // Safety contract: a restored backup must never silently re-arm cloud-side
+      // deletion. exportBackup() always writes this switch as false, so a
+      // hand-crafted backup is the only way to smuggle it in — refuse it loudly.
+      if (this.cfg.strm_delete_cloud_on_missing) {
+        this.cfg.strm_delete_cloud_on_missing = false;
+        this.addLog(
+          'WARN',
+          '备份恢复',
+          '备份中包含 strm_delete_cloud_on_missing=true（失踪即删云端），出于安全考虑已强制关闭；如确需启用请在系统设置中手动打开'
+        );
       }
 
       const strKeys = [

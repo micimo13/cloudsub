@@ -119,12 +119,36 @@ const HOMOPHONE_FOLD_MAP: Record<string, string> = {
   逆: '匿',
 };
 
+const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
+
+/**
+ * Restores emoji that were used to dodge censorship (e.g. `凡人修🧚传` -> `凡人修仙传`).
+ *
+ * The mapping is deliberately applied ONLY when the emoji is glued to a CJK character.
+ * A free-standing emoji is decoration, not a substitution: turning `斗罗大陆 🔥 第2季`
+ * into `斗罗大陆 火 第2季` used to pollute every downstream similarity/naming pass.
+ * Free-standing emoji are left untouched here and removed by stripResidualEmojis().
+ */
 export function restoreCensoredEmojis(raw: string): string {
   let out = String(raw || '');
   for (const [emoji, ch] of EMOJI_CENSORSHIP_MAP) {
-    if (out.includes(emoji)) {
-      out = out.split(emoji).join(ch);
+    if (!out.includes(emoji)) continue;
+    let rebuilt = '';
+    let cursor = 0;
+    while (true) {
+      const hit = out.indexOf(emoji, cursor);
+      if (hit === -1) {
+        rebuilt += out.slice(cursor);
+        break;
+      }
+      rebuilt += out.slice(cursor, hit);
+      const prevCh = hit > 0 ? out[hit - 1] : '';
+      const nextCh = out[hit + emoji.length] || '';
+      const glued = CJK_CHAR_RE.test(prevCh) || CJK_CHAR_RE.test(nextCh);
+      rebuilt += glued ? ch : emoji;
+      cursor = hit + emoji.length;
     }
+    out = rebuilt;
   }
   return out;
 }
@@ -164,9 +188,34 @@ const SPECIAL_STRONG_RE =
   /(特别篇|番外篇?|总集篇|(?<![A-Za-z0-9])(?:OVA|OAD)(?:\s*\d{1,2})?(?![A-Za-z0-9])|(?<![A-Za-z0-9])SP(?:\s*\d{1,2})?(?![A-Za-z0-9])|(?<![A-Za-z0-9])E\d{1,4}\.5(?![\d])|第\s*\d{1,4}\.5\s*[集话])/i;
 const SPECIAL_SOFT_RE = /(中章|终章|前传|剧场版)/i;
 
-const CN_NUM: Record<string, number> = {
-  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
-};
+// [xiaoma fix] `CN_NUM` used to live here. It became dead code once parseCnOrdinal()
+// replaced its only consumer below; a flat 一..十 table also cannot express 十一..九十九.
+// Removed to keep a single source of truth for Chinese season ordinals.
+
+/**
+ * Parses a season ordinal written in Arabic digits or Chinese numerals.
+ * Handles 一..九, 十, 十一..九十九. Returns null when the token is not a number.
+ */
+export function parseCnOrdinal(raw: string): number | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const n = parseInt(s, 10);
+    return Number.isFinite(n) ? n : null;
+  }
+  const digits: Record<string, number> = {
+    一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+  };
+  if (s === '十') return 10;
+  const tens = s.match(/^([一二三四五六七八九])?十([一二三四五六七八九])?$/);
+  if (tens) {
+    const high = tens[1] ? digits[tens[1]] : 1;
+    const low = tens[2] ? digits[tens[2]] : 0;
+    return high * 10 + low;
+  }
+  if (s.length === 1 && Object.prototype.hasOwnProperty.call(digits, s)) return digits[s];
+  return null;
+}
 
 export function parseWordsReplaceText(text: string): {
   rows: Array<[string, string]>;
@@ -217,6 +266,20 @@ export function applyWordsReplace(input: string, customRules: Array<[string, str
       // Skip invalid rule safely
     }
   }
+  // Normalize "第X季" to Sxx before rule expansion, otherwise the built-in
+  // ['第([0-9一二三四五六七八九十]+)季','S$1'] rule emits mixed forms such as "S二",
+  // which then leaks into stripped_note / 规则调试 output and breaks exact matches.
+  //
+  // [xiaoma fix] Pure-Arabic input keeps its original padding (第02季 -> S02), which is
+  // exactly what the built-in rule produced before this normalization existed. Without
+  // this guard the padding is silently dropped (第02季 -> S2), and stripped_note feeds
+  // the candidate-similarity pass in matcher.ts (see normCand), so that is a behaviour
+  // change, not cosmetics. Only Chinese numerals need real conversion.
+  out = out.replace(/第\s*([0-9一二三四五六七八九十]+)\s*季/g, (whole: string, raw: string) => {
+    if (/^\d+$/.test(raw)) return `S${raw}`;
+    const n = parseCnOrdinal(raw);
+    return n === null ? whole : `S${n}`;
+  });
   out = restoreCensoredEmojis(out);
   for (const [pat, rep] of [...WORDS_REPLACE_DEFAULT, ...customRules]) {
     try {
@@ -652,7 +715,8 @@ function parseSeasonAndEpisode(
   if (sMatch) {
     const rawS = sMatch[1];
     const parsedNum = parseInt(rawS, 10);
-    season = CN_NUM[rawS] ?? (Number.isFinite(parsedNum) ? parsedNum : 1);
+    // parseCnOrdinal also covers 十一..九十九, which the flat CN_NUM table could not.
+    season = parseCnOrdinal(rawS) ?? (Number.isFinite(parsedNum) ? parsedNum : 1);
     hasExplicitSeason = true;
   } else if (/年番\s*(\d+)/.test(note)) {
     const nf = note.match(/年番\s*(\d+)/);
@@ -669,8 +733,12 @@ function parseSeasonAndEpisode(
     episode = seMatch[2];
     hasExplicitSeason = true;
   } else {
+    // The `第` branch MUST NOT swallow a season marker: in "灵笼 第2季/05.mkv" the `2`
+    // belongs to the season, not the episode. Requiring "not followed by 季/部" (and
+    // forbidding a longer digit run) keeps that boundary intact while still accepting
+    // "第08集", "第8话", "第 12 期" and bare "第5".
     const eMatch =
-      note.match(/(?:(?<![A-Za-z0-9])EP?|第)\s*(\d{1,4}(?:\.5)?)\s*[集话期]?/i) ||
+      note.match(/(?:(?<![A-Za-z0-9])EP?|第)\s*(\d{1,4}(?:\.5)?)(?!\d)(?!\s*[季部])\s*[集话期]?/i) ||
       note.match(/(?<![A-Za-z0-9])SP\s*(\d{1,2})(?![A-Za-z0-9])/i);
     if (eMatch) {
       episode = eMatch[1];
