@@ -5176,13 +5176,15 @@ export class CloudSubStore {
     subs: Subscription[];
     wordsReplaceText: string;
   } {
-    // Strictly sanitized backup: NEVER exports secrets, cookies, API keys, or tokens
+    // Strictly sanitized backup: NEVER exports secrets, cookies, API keys, or tokens,
+    // and never carries the "delete cloud copy when STRM vanishes" switch.
     return {
       version: 1,
       exported_at: new Date().toISOString(),
       cfg: {
         ...this.cfg,
         category_dirs: { ...this.cfg.category_dirs },
+        strm_delete_cloud_on_missing: false,
       },
       subs: this.subs.map((s) => ({ ...s, genres: [...s.genres], extra_list: [...s.extra_list] })),
       wordsReplaceText: this.wordsReplaceText,
@@ -5273,6 +5275,18 @@ export class CloudSubStore {
         if (typeof incomingCfg[k] === 'boolean') {
           (this.cfg as unknown as Record<string, unknown>)[k] = incomingCfg[k];
         }
+      }
+
+      // Safety contract: a restored backup must never silently re-arm cloud-side
+      // deletion. exportBackup() always writes this switch as false, so a
+      // hand-crafted backup is the only way to smuggle it in — refuse it loudly.
+      if (this.cfg.strm_delete_cloud_on_missing) {
+        this.cfg.strm_delete_cloud_on_missing = false;
+        this.addLog(
+          'WARN',
+          '备份恢复',
+          '备份中包含 strm_delete_cloud_on_missing=true（失踪即删云端），出于安全考虑已强制关闭；如确需启用请在系统设置中手动打开'
+        );
       }
 
       const strKeys = [
