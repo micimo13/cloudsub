@@ -1265,7 +1265,17 @@ async function startServer() {
         const { done, value } = await reader.read();
         if (done) break;
         if (!res.write(Buffer.from(value))) {
-          await new Promise<void>((resolve) => res.once('drain', resolve));
+          // Resolve on 'drain' OR 'close'. A client abort never emits 'drain', which
+          // used to strand this promise (and the upstream reader) until process exit.
+          await new Promise<void>((resolve) => {
+            const settle = () => {
+              res.off('drain', settle);
+              res.off('close', settle);
+              resolve();
+            };
+            res.once('drain', settle);
+            res.once('close', settle);
+          });
         }
       }
       res.end();
@@ -1517,7 +1527,17 @@ async function startServer() {
         const { done, value } = await reader.read();
         if (done) break;
         if (!res.write(Buffer.from(value))) {
-          await new Promise<void>((resolve) => res.once('drain', resolve));
+          // Resolve on 'drain' OR 'close'. A client abort never emits 'drain', which
+          // used to strand this promise (and the upstream reader) until process exit.
+          await new Promise<void>((resolve) => {
+            const settle = () => {
+              res.off('drain', settle);
+              res.off('close', settle);
+              resolve();
+            };
+            res.once('drain', settle);
+            res.once('close', settle);
+          });
         }
       }
       res.end();
