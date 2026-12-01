@@ -277,6 +277,20 @@ export interface SafeConfig {
   emby_truth: boolean;
   emby_auto_refresh: boolean;
   emby_url: string;
+  emby_proxy_enable: boolean;
+  emby_proxy_port: number;
+  emby_proxy_status?: {
+    enabled: boolean;
+    listening: boolean;
+    port: number;
+    target: string;
+    redirects302: number;
+    proxied: number;
+    cacheHits: number;
+    fallbacks: number;
+    wsConnections: number;
+    lastError: string;
+  };
   strm_enable: boolean;
   strm_dir: string;
   strm_base_url: string;

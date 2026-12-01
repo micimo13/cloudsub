@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -30,6 +31,7 @@ import {
   validateServiceUrl,
   verifyShareLinkAliveReal,
 } from './src/server/drivers.ts';
+import { embyProxyManager } from './src/server/embyProxy.ts';
 import {
   classifyMediaCategory,
   evaluateMatchAndNaming,
@@ -40,9 +42,12 @@ import { startBackgroundScheduler } from './src/server/scheduler.ts';
 import { isSafeExternalUrl, store } from './src/server/store.ts';
 import {
   isAllowed115HlsHost,
+  isSafeRedirectCdnUrl,
   resolve115DirectUrlReal,
+  resolve115ProDirectUrlReal,
   resolve115VideoPlayReal,
   rewrite115M3u8ToProxy,
+  sanitizeClientUserAgent,
   UA_115_PLAY,
   verifyHlsTargetUrl,
   verifyPickCodeSig,
@@ -57,7 +62,6 @@ import type { LogLevel, MediaCategory, MediaRegion, WecomMsgStyle } from './src/
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
-const STRM_PORT = Number(process.env.STRM_PORT || 0);
 const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 
 async function startServer() {
@@ -1176,33 +1180,147 @@ async function startServer() {
   });
 
   // =========================================================================
-  // Built-in STRM 115 Online Play HLS Proxy (files/video m3u8 + authenticated .ts proxy)
-  // Solves 115 /files/download "文件大小超出限制" and se=u,ua Cookie+UA anti-hotlink!
+  // Built-in 115 ProAPI Original-Quality 302 Accelerator + Emby 302 Proxy
+  // Primary: proapi.115.com/app/chrome/downurl (M115 RSA+XOR) + client UA passthrough -> HTTP 302 (zero bandwidth)
+  // Fallback: /files/download (small files) -> /files/video HLS proxy
   // =========================================================================
-  const getProxyOriginPrefix = (req: express.Request): string => {
-    const host = req.get('host');
-    if (host) {
-      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
-        .split(',')[0]
-        .trim();
-      return `${proto}://${host}`;
-    }
+  const sendRawJson = (res: ServerResponse, statusCode: number, payload: unknown) => {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.end(JSON.stringify(payload));
+  };
+
+  const getRawProxyOriginPrefix = (req: IncomingMessage): string => {
+    const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = xfProto === 'https' ? 'https' : 'http';
+    const xfHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const host = xfHost || String(req.headers.host || '').trim();
+    if (host) return `${proto}://${host}`;
     return (store.cfg.strm_base_url || '').trim().replace(/\/+$/, '');
   };
 
-  const handleStrmPlay = async (req: express.Request, res: express.Response) => {
-    const pc = String(req.query.pc || '').trim();
-    const sig = String(req.query.sign || '').trim();
+  const streamDirectUrlToClient = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    targetUrl: string,
+    ua: string,
+    attachCookie: boolean
+  ) => {
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': ua,
+        Referer: 'https://115.com/',
+      };
+      if (attachCookie) {
+        headers.Cookie = store.secrets.cookie115;
+      }
+      if (typeof req.headers.range === 'string' && req.headers.range) {
+        headers.Range = req.headers.range;
+      }
+      const upstream = await fetch(targetUrl, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers,
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      res.statusCode = upstream.status;
+      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      if (req.method === 'HEAD' || !upstream.body) {
+        res.end();
+        return;
+      }
+      const reader = upstream.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!res.write(Buffer.from(value))) {
+          await new Promise<void>((resolve) => res.once('drain', resolve));
+        }
+      }
+      res.end();
+    } catch {
+      if (!res.headersSent) {
+        res.statusCode = 502;
+        res.end();
+      } else {
+        res.end();
+      }
+    }
+  };
+
+  const handleStrmPlay = async (req: IncomingMessage, res: ServerResponse) => {
+    const urlObj = new URL(req.url || '/', 'http://localhost');
+    const pc = String(urlObj.searchParams.get('pc') || '').trim();
+    const sig = String(urlObj.searchParams.get('sign') || '').trim();
+    const forceHls = urlObj.searchParams.get('hls') === '1';
+
     if (!verifyPickCodeSig(pc, sig, store.secrets.strm_secret)) {
-      res.status(403).json({ ok: false, error: 'STRM 播放签名无效或已失效' });
+      sendRawJson(res, 403, { ok: false, error: 'STRM 播放签名无效或已失效' });
       return;
     }
     if (!store.secrets.cookie115.trim()) {
-      res.status(503).json({ ok: false, error: '未登录 115 网盘，请先在系统设置完成 115 扫码登录' });
+      sendRawJson(res, 503, { ok: false, error: '未登录 115 网盘，请先在系统设置完成 115 扫码登录' });
       return;
     }
 
-    // 1. Primary path: 115 Online Play API (/files/video -> master m3u8 + authenticated HLS proxy)
+    const clientUa = sanitizeClientUserAgent(
+      typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
+    );
+    let proError = '';
+
+    // 1. Primary path: True original-quality 115 ProAPI (/app/chrome/downurl) with client UA passthrough
+    //    In 302 mode (default), returns HTTP 302 straight to 115 CDN -> ZERO host video bandwidth!
+    if (!forceHls) {
+      const proInfo = await resolve115ProDirectUrlReal({
+        cookie: store.secrets.cookie115,
+        pickCode: pc,
+        userAgent: clientUa,
+        cacheMin: store.cfg.strm_cache_min,
+      });
+
+      if (proInfo.ok && proInfo.url && isSafeRedirectCdnUrl(proInfo.url)) {
+        if (store.cfg.strm_redirect_mode === '302') {
+          res.statusCode = 302;
+          res.setHeader('Location', proInfo.url);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('X-CloudSub-302', proInfo.cached ? '115-proapi-cache' : '115-proapi-live');
+          res.end();
+          return;
+        }
+        await streamDirectUrlToClient(req, res, proInfo.url, clientUa, false);
+        return;
+      }
+      proError = proInfo.error || '';
+
+      // 2. Fallback 1: Legacy /files/download (works for smaller files if ProAPI is temporarily unavailable)
+      const directFallback = await resolve115DirectUrlReal({
+        cookie: store.secrets.cookie115,
+        pickCode: pc,
+        userAgent: clientUa,
+        cacheMin: store.cfg.strm_cache_min,
+      });
+      if (directFallback.ok && directFallback.url && isSafeRedirectCdnUrl(directFallback.url)) {
+        if (store.cfg.strm_redirect_mode === '302') {
+          res.statusCode = 302;
+          res.setHeader('Location', directFallback.url);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('X-CloudSub-302', '115-download-fallback');
+          res.end();
+          return;
+        }
+        await streamDirectUrlToClient(req, res, directFallback.url, clientUa, true);
+        return;
+      }
+    }
+
+    // 3. Fallback 2: 115 Online Play API (/files/video -> master m3u8 + authenticated HLS proxy)
     const videoInfo = await resolve115VideoPlayReal({
       cookie: store.secrets.cookie115,
       pickCode: pc,
@@ -1211,9 +1329,10 @@ async function startServer() {
 
     if (videoInfo.ok && videoInfo.videoUrl) {
       if (req.method === 'HEAD') {
+        res.statusCode = 200;
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
-        res.status(200).end();
+        res.end();
         return;
       }
       try {
@@ -1228,128 +1347,74 @@ async function startServer() {
           signal: AbortSignal.timeout(15000),
         });
         if (!m3u8Resp.ok) {
-          res.status(502).json({
+          sendRawJson(res, 502, {
             ok: false,
-            error: `拉取 115 HLS 主播放列表失败 (HTTP ${m3u8Resp.status})，请检查 115 登录状态`,
+            error: `拉取 115 HLS 回退播放列表失败 (HTTP ${m3u8Resp.status})`,
           });
           return;
         }
         const m3u8Text = await m3u8Resp.text();
         if (!m3u8Text.includes('#EXTM3U')) {
-          res.status(502).json({
+          sendRawJson(res, 502, {
             ok: false,
-            error: '115 播放接口未返回有效的 #EXTM3U 播放列表（可能未转码完成或 Cookie 已过期）',
+            error: '115 回退播放接口未返回有效的 #EXTM3U 列表',
           });
           return;
         }
         const rewritten = rewrite115M3u8ToProxy({
           m3u8Text,
           baseUrl: m3u8Resp.url || videoInfo.videoUrl,
-          proxyOriginPrefix: getProxyOriginPrefix(req),
+          proxyOriginPrefix: getRawProxyOriginPrefix(req),
           pickCode: pc,
           pickCodeSig: sig,
           secret: store.secrets.strm_secret,
         });
+        res.statusCode = 200;
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
-        res.status(200).send(rewritten);
+        res.end(rewritten);
         return;
       } catch (err) {
-        res.status(502).json({
+        sendRawJson(res, 502, {
           ok: false,
-          error: `代理 115 HLS 主播放列表异常：${(err as Error).message}`,
+          error: `代理 115 HLS 回退流异常：${(err as Error).message}`,
         });
         return;
       }
     }
 
-    // 2. Fallback for small/non-transcoded files (<115MB) via /files/download
-    const directFallback = await resolve115DirectUrlReal({
-      cookie: store.secrets.cookie115,
-      pickCode: pc,
-      userAgent: UA_115_PLAY,
-      cacheMin: store.cfg.strm_cache_min,
-    });
-    if (directFallback.ok && directFallback.url) {
-      if (store.cfg.strm_redirect_mode === '302') {
-        res.setHeader('Cache-Control', 'private, max-age=180');
-        res.redirect(302, directFallback.url);
-        return;
-      }
-      const controller = new AbortController();
-      res.on('close', () => controller.abort());
-      try {
-        const headers: Record<string, string> = {
-          Cookie: store.secrets.cookie115,
-          'User-Agent': UA_115_PLAY,
-          Referer: 'https://115.com/',
-        };
-        if (typeof req.headers.range === 'string' && req.headers.range) {
-          headers.Range = req.headers.range;
-        }
-        const upstream = await fetch(directFallback.url, {
-          method: req.method,
-          headers,
-          redirect: 'follow',
-          signal: controller.signal,
-        });
-        res.status(upstream.status);
-        for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
-          const val = upstream.headers.get(h);
-          if (val) res.setHeader(h, val);
-        }
-        if (req.method === 'HEAD' || !upstream.body) {
-          res.end();
-          return;
-        }
-        const reader = upstream.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!res.write(Buffer.from(value))) {
-            await new Promise<void>((resolve) => res.once('drain', resolve));
-          }
-        }
-        res.end();
-        return;
-      } catch {
-        if (!res.headersSent) res.status(502).end();
-        else res.end();
-        return;
-      }
-    }
-
-    res.status(videoInfo.notTranscoded ? 503 : 502).json({
+    sendRawJson(res, videoInfo.notTranscoded ? 503 : 502, {
       ok: false,
       error:
+        proError ||
         videoInfo.error ||
-        directFallback.error ||
-        '无法解析 115 在线播放流（请确认 115 登录有效且云端已完成转码）',
+        '无法解析 115 播放直链（请确认 115 登录有效且文件未被删除）',
     });
   };
 
-  const handleStrmHls = async (req: express.Request, res: express.Response) => {
-    const pc = String(req.query.pc || '').trim();
-    const sig = String(req.query.sign || '').trim();
-    const encodedUrl = String(req.query.u || '').trim();
-    const urlSig = String(req.query.us || '').trim();
+  const handleStrmHls = async (req: IncomingMessage, res: ServerResponse) => {
+    const urlObj = new URL(req.url || '/', 'http://localhost');
+    const pc = String(urlObj.searchParams.get('pc') || '').trim();
+    const sig = String(urlObj.searchParams.get('sign') || '').trim();
+    const encodedUrl = String(urlObj.searchParams.get('u') || '').trim();
+    const urlSig = String(urlObj.searchParams.get('us') || '').trim();
 
     if (!verifyPickCodeSig(pc, sig, store.secrets.strm_secret)) {
-      res.status(403).json({ ok: false, error: 'STRM 播放签名无效' });
+      sendRawJson(res, 403, { ok: false, error: 'STRM 播放签名无效' });
       return;
     }
     let targetUrl = '';
     try {
       targetUrl = Buffer.from(encodedUrl, 'base64url').toString('utf8');
     } catch {
-      res.status(400).json({ ok: false, error: '无效的 HLS 分片参数' });
+      sendRawJson(res, 400, { ok: false, error: '无效的 HLS 分片参数' });
       return;
     }
     if (
       !isAllowed115HlsHost(targetUrl) ||
       !verifyHlsTargetUrl(pc, targetUrl, urlSig, store.secrets.strm_secret)
     ) {
-      res.status(403).json({ ok: false, error: 'HLS 代理地址校验失败' });
+      sendRawJson(res, 403, { ok: false, error: 'HLS 代理地址校验失败' });
       return;
     }
 
@@ -1386,30 +1451,33 @@ async function startServer() {
 
       if (isPlaylist) {
         if (!upstream.ok) {
-          res.status(upstream.status).end();
+          res.statusCode = upstream.status;
+          res.end();
           return;
         }
         if (req.method === 'HEAD') {
+          res.statusCode = 200;
           res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-          res.status(200).end();
+          res.end();
           return;
         }
         const text = await upstream.text();
         const rewritten = rewrite115M3u8ToProxy({
           m3u8Text: text,
           baseUrl: upstream.url || targetUrl,
-          proxyOriginPrefix: getProxyOriginPrefix(req),
+          proxyOriginPrefix: getRawProxyOriginPrefix(req),
           pickCode: pc,
           pickCodeSig: sig,
           secret: store.secrets.strm_secret,
         });
+        res.statusCode = 200;
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
-        res.status(200).send(rewritten);
+        res.end(rewritten);
         return;
       }
 
-      res.status(upstream.status);
+      res.statusCode = upstream.status;
       for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
         const val = upstream.headers.get(h);
         if (val) res.setHeader(h, val);
@@ -1429,20 +1497,44 @@ async function startServer() {
       res.end();
     } catch {
       if (!res.headersSent) {
-        res.status(502).end();
+        res.statusCode = 502;
+        res.end();
       } else {
         res.end();
       }
     }
   };
 
+  const reconcileEmbyProxy = () =>
+    embyProxyManager.reconcile({
+      enable: Boolean(store.cfg.emby_proxy_enable),
+      port: Number(store.cfg.emby_proxy_port || 8095),
+      mainPort: PORT,
+      getContext: () => ({
+        embyUrl: store.cfg.emby_url,
+        embyApiKey: store.secrets.emby_api_key,
+        cookie115: store.secrets.cookie115,
+        strmRoot: store.cfg.strm_dir,
+        strmCacheMin: store.cfg.strm_cache_min,
+        strmRedirectMode: store.cfg.strm_redirect_mode,
+        onLog: (level, stage, msg) => store.addLog(level, stage, msg),
+        handleStrmPlay,
+        handleStrmHls,
+      }),
+    });
+
   app.get('/api/strm/play', handleStrmPlay);
   app.head('/api/strm/play', handleStrmPlay);
   app.get('/api/strm/hls', handleStrmHls);
   app.head('/api/strm/hls', handleStrmHls);
 
+  app.get('/api/emby-proxy/status', (_req, res) => {
+    res.json({ ok: true, status: embyProxyManager.getStatus() });
+  });
+
   app.post('/api/strm/sync', async (_req, res) => {
     const result = await store.syncStrmLibraryReal();
+    embyProxyManager.clearMediaCache();
     res.status(result.ok ? 200 : 400).json(result);
   });
 
@@ -1897,7 +1989,7 @@ async function startServer() {
     res.json({ ok: check.ok, msg: check.msg });
   });
 
-  app.post('/api/settings', (req, res) => {
+  app.post('/api/settings', async (req, res) => {
     const body = req.body || {};
 
     // Self-hosted / NAS services allow LAN/Docker hosts while still blocking cloud metadata
@@ -1934,6 +2026,7 @@ async function startServer() {
       'ali_temp_keep_hours',
       'clean_115_days',
       'clean_ali_days',
+      'emby_proxy_port',
       'strm_cache_min',
       'job_watchdog_min',
       'job_skipwatch_min',
@@ -1956,6 +2049,7 @@ async function startServer() {
       'lib_check',
       'emby_truth',
       'emby_auto_refresh',
+      'emby_proxy_enable',
       'strm_enable',
       'strm_prune_orphans',
       'strm_sync_subtitles',
@@ -2072,6 +2166,8 @@ async function startServer() {
         .filter(Boolean);
     }
 
+    embyProxyManager.clearMediaCache();
+    await reconcileEmbyProxy();
     store.addLog('INFO', '保存配置', '系统配置已持久化写入本地 SQLite 数据库');
     store.persist();
     res.json({ ok: true, cfg: store.getSafeConfig() });
@@ -2246,19 +2342,10 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[CloudSub] Server running on http://0.0.0.0:${PORT} (DB: ${store.db.dbPath})`);
     startBackgroundScheduler();
-  });
-
-  if (Number.isInteger(STRM_PORT) && STRM_PORT > 0 && STRM_PORT !== PORT) {
-    const strmApp = express();
-    strmApp.get('/api/health', (_req, res) => res.json({ ok: true, service: 'cloudsub-strm' }));
-    strmApp.get('/api/strm/play', handleStrmPlay);
-    strmApp.head('/api/strm/play', handleStrmPlay);
-    strmApp.get('/api/strm/hls', handleStrmHls);
-    strmApp.head('/api/strm/hls', handleStrmHls);
-    strmApp.listen(STRM_PORT, '0.0.0.0', () => {
-      console.log(`[CloudSub] Dedicated STRM HLS proxy server listening on http://0.0.0.0:${STRM_PORT}`);
+    reconcileEmbyProxy().catch((err) => {
+      console.error('[CloudSub] Emby 302 Proxy init error:', err);
     });
-  }
+  });
 }
 
 startServer().catch((err) => {

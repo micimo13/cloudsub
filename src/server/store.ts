@@ -72,6 +72,7 @@ import {
   parseWordsReplaceText,
 } from './matcher.ts';
 import { aliShareRapidTransferTo115Real, cleanAliTempDirReal } from './rapid115.ts';
+import { embyProxyManager } from './embyProxy.ts';
 import { countStrmFiles, sync115LibraryToStrmReal } from './strm.ts';
 import { sendWecomRichReal, summarizeArchivedEpisodes, type WecomRichNotice } from './wecom.ts';
 
@@ -106,6 +107,8 @@ export interface InternalConfig {
   emby_truth: boolean;
   emby_auto_refresh: boolean;
   emby_url: string;
+  emby_proxy_enable: boolean;
+  emby_proxy_port: number;
   strm_enable: boolean;
   strm_dir: string;
   strm_base_url: string;
@@ -300,6 +303,7 @@ export class CloudSubStore {
     };
 
     const defaultStrmDir = process.env.CLOUDSUB_STRM_DIR || path.join(path.dirname(this.db.dbPath), 'strm');
+    const envProxyPort = Number(process.env.EMBY_PROXY_PORT || process.env.STRM_PORT || 0);
 
     this.cfg = {
       poll_interval_min: 30,
@@ -326,6 +330,8 @@ export class CloudSubStore {
       emby_truth: true,
       emby_auto_refresh: true,
       emby_url: process.env.EMBY_URL || '',
+      emby_proxy_enable: envProxyPort > 0,
+      emby_proxy_port: envProxyPort > 0 ? envProxyPort : 8095,
       strm_enable: true,
       strm_dir: defaultStrmDir,
       strm_base_url: process.env.CLOUDSUB_STRM_BASE_URL || `http://127.0.0.1:${process.env.PORT || 3000}`,
@@ -1604,6 +1610,7 @@ export class CloudSubStore {
       ext_token_count: this.secrets.ext_tokens.length,
       db_path: this.db.dbPath,
       strm_count: countStrmFiles(this.cfg.strm_dir),
+      emby_proxy_status: embyProxyManager.getStatus(),
       web_auth_enabled: Boolean((process.env.CLOUDSUB_WEB_PASSWORD || '').trim()),
     };
   }
@@ -4578,6 +4585,7 @@ export class CloudSubStore {
         'ali_temp_keep_hours',
         'clean_115_days',
         'clean_ali_days',
+        'emby_proxy_port',
         'strm_cache_min',
         'job_watchdog_min',
         'job_skipwatch_min',
@@ -4599,6 +4607,7 @@ export class CloudSubStore {
         'lib_check',
         'emby_truth',
         'emby_auto_refresh',
+        'emby_proxy_enable',
         'strm_enable',
         'strm_prune_orphans',
         'strm_sync_subtitles',

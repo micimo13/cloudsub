@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { delete115Real, list115AllFilesReal, type P115FileEntry } from './drivers.ts';
+import { m115Decode, m115Encode, m115GenerateKey } from './m115Crypto.ts';
 
 const UA_115 =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/27.0.6.7';
@@ -37,8 +38,34 @@ interface VideoPlayCacheEntry {
   expiresAt: number;
 }
 
+const proDirectLinkCache = new Map<string, DirectLinkCacheEntry>();
 const directLinkCache = new Map<string, DirectLinkCacheEntry>();
 const videoPlayCache = new Map<string, VideoPlayCacheEntry>();
+
+let manifestLookupCache: {
+  root: string;
+  mtimeMs: number;
+  checkedAt: number;
+  byRelPath: Map<string, string>;
+  byBaseName: Map<string, string[]>;
+} | null = null;
+
+export function sanitizeClientUserAgent(rawUa?: string): string {
+  const cleaned = String(rawUa || '')
+    .replace(/[\r\n\x00-\x1f\x7f]/g, ' ')
+    .trim()
+    .slice(0, 256);
+  return cleaned || UA_115;
+}
+
+export function isSafeRedirectCdnUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 export function isValidPickCode(pc: string): boolean {
   return PICKCODE_RE.test(pc.trim());
@@ -365,8 +392,347 @@ export function countStrmFiles(strmRoot: string): number {
 }
 
 /**
- * Resolves a real 115 CDN direct-download URL for 302 playback acceleration (like tg-to-go / p115 302).
- * Caches by (pickCode + UA hash) so player seeks & retries respond in <2ms without hitting 115 rate limits.
+ * Extract 115 pickcode from a .strm file body or CloudSub play URL.
+ */
+export function extractPickCodeFromStrmContent(rawText: string): string | null {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  const firstLine = text.split(/\r?\n/)[0]?.trim() || '';
+  if (!firstLine) return null;
+  try {
+    const parsed = new URL(firstLine);
+    const pc = (
+      parsed.searchParams.get('pc') ||
+      parsed.searchParams.get('pickcode') ||
+      parsed.searchParams.get('pick_code') ||
+      ''
+    ).trim();
+    if (isValidPickCode(pc)) return pc;
+  } catch {
+    const match = firstLine.match(/[?&](?:pc|pickcode|pick_code)=([A-Za-z0-9]{6,32})/i);
+    if (match && isValidPickCode(match[1])) return match[1];
+  }
+  return null;
+}
+
+function getCachedManifestLookup(strmRoot: string): {
+  byRelPath: Map<string, string>;
+  byBaseName: Map<string, string[]>;
+} {
+  const root = getStrmRootResolved(strmRoot);
+  const manifestPath = path.join(root, STRM_MANIFEST_FILE);
+  const now = Date.now();
+  if (
+    manifestLookupCache &&
+    manifestLookupCache.root === root &&
+    now - manifestLookupCache.checkedAt < 10_000
+  ) {
+    return manifestLookupCache;
+  }
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(manifestPath).mtimeMs;
+  } catch {
+    return { byRelPath: new Map(), byBaseName: new Map() };
+  }
+  if (
+    manifestLookupCache &&
+    manifestLookupCache.root === root &&
+    manifestLookupCache.mtimeMs === mtimeMs
+  ) {
+    manifestLookupCache.checkedAt = now;
+    return manifestLookupCache;
+  }
+
+  const manifest = loadStrmManifest(root);
+  const byRelPath = new Map<string, string>();
+  const byBaseName = new Map<string, string[]>();
+  for (const entry of Object.values(manifest)) {
+    if (!entry || !isValidPickCode(entry.pickCode || '')) continue;
+    const normRel = String(entry.relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    if (normRel) {
+      byRelPath.set(normRel, entry.pickCode);
+      const baseNoExt = path.posix.basename(normRel).replace(/\.strm$/i, '');
+      if (baseNoExt) {
+        const list = byBaseName.get(baseNoExt) || [];
+        if (!list.includes(entry.pickCode)) list.push(entry.pickCode);
+        byBaseName.set(baseNoExt, list);
+      }
+    }
+    if (entry.fileName) {
+      const fnNoExt = String(entry.fileName).replace(VIDEO_EXT_RE, '').toLowerCase();
+      if (fnNoExt) {
+        const list = byBaseName.get(fnNoExt) || [];
+        if (!list.includes(entry.pickCode)) list.push(entry.pickCode);
+        byBaseName.set(fnNoExt, list);
+      }
+    }
+  }
+  manifestLookupCache = { root, mtimeMs, checkedAt: now, byRelPath, byBaseName };
+  return manifestLookupCache;
+}
+
+/**
+ * Resolves a 115 pickcode from an Emby MediaSource.Path or Item.Path.
+ * Supports:
+ * 1. Direct CloudSub URL stored in Emby MediaSource.Path (zero disk I/O)
+ * 2. Local .strm file confined strictly inside strmRoot (handles Docker mount prefix differences)
+ * 3. .cloudsub_strm_manifest.json lookup by relative path suffix or unique basename
+ */
+export function resolvePickCodeFromEmbyMediaPath(params: {
+  mediaPath: string;
+  strmRoot: string;
+}): { pickCode: string; source: 'inline_url' | 'local_strm' | 'manifest' } | null {
+  const raw = String(params.mediaPath || '').trim();
+  if (!raw) return null;
+
+  // 1. Direct URL (Emby commonly puts the .strm content URL directly in MediaSource.Path)
+  if (/^https?:\/\//i.test(raw) || raw.includes('/api/strm/play')) {
+    const pc = extractPickCodeFromStrmContent(raw);
+    if (pc) return { pickCode: pc, source: 'inline_url' };
+  }
+
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  const normalized = raw.replace(/\\/g, '/');
+  const rawSegments = normalized.split('/').filter((s) => s !== '');
+  // Reject any path containing explicit traversal segments
+  if (rawSegments.some((s) => s === '..' || s === '.')) {
+    return null;
+  }
+
+  // Convert media file path to candidate .strm relative suffix segments
+  const strmSegments = [...rawSegments];
+  if (strmSegments.length > 0) {
+    const last = strmSegments[strmSegments.length - 1];
+    if (!last.toLowerCase().endsWith('.strm')) {
+      strmSegments[strmSegments.length - 1] = last.replace(VIDEO_EXT_RE, '') + '.strm';
+    }
+  }
+
+  // 2. Local .strm lookup strictly confined inside strmRoot
+  if (fs.existsSync(rootResolved)) {
+    const candidateFiles: string[] = [];
+    // If raw is an absolute path already under rootResolved
+    if (path.isAbsolute(raw)) {
+      const absCandidate = path.resolve(raw);
+      if (absCandidate.startsWith(rootResolved + path.sep) && absCandidate.toLowerCase().endsWith('.strm')) {
+        candidateFiles.push(absCandidate);
+      }
+    }
+    // Try suffix slices (e.g. Emby path /media/strm/电影/xxx.strm -> strmRoot/电影/xxx.strm)
+    const maxStart = Math.max(0, strmSegments.length - 1);
+    for (let i = 0; i <= maxStart; i++) {
+      const relSlice = strmSegments.slice(i);
+      if (relSlice.length === 0 || relSlice.length > 8) continue;
+      const candidate = path.resolve(rootResolved, ...relSlice);
+      if (candidate.startsWith(rootResolved + path.sep)) {
+        candidateFiles.push(candidate);
+      }
+    }
+
+    const seen = new Set<string>();
+    for (const filePath of candidateFiles) {
+      if (seen.has(filePath)) continue;
+      seen.add(filePath);
+      try {
+        if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          const content = fs.readFileSync(filePath, 'utf8').slice(0, 4096);
+          const pc = extractPickCodeFromStrmContent(content);
+          if (pc) return { pickCode: pc, source: 'local_strm' };
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  // 3. Manifest lookup by normalized relative suffix or unique basename
+  const lookup = getCachedManifestLookup(rootResolved);
+  if (lookup.byRelPath.size > 0) {
+    for (let i = 0; i < strmSegments.length; i++) {
+      const relKey = strmSegments.slice(i).join('/').toLowerCase();
+      const pc = lookup.byRelPath.get(relKey);
+      if (pc) return { pickCode: pc, source: 'manifest' };
+    }
+    const baseName = (strmSegments[strmSegments.length - 1] || '')
+      .replace(/\.strm$/i, '')
+      .toLowerCase();
+    if (baseName) {
+      const matches = lookup.byBaseName.get(baseName);
+      if (matches && matches.length === 1) {
+        return { pickCode: matches[0], source: 'manifest' };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Primary true zero-bandwidth original-quality 115 302 direct-link resolver.
+ * Uses `POST https://proapi.115.com/app/chrome/downurl` with M115 RSA+XOR cipher
+ * and forwards the REAL playing client's User-Agent (so 115 CDN binds the signed
+ * original-file URL to the player's UA, allowing HTTP 302 direct playback of 4K REMUX
+ * files of any size with zero server video bandwidth).
+ */
+export async function resolve115ProDirectUrlReal(params: {
+  cookie: string;
+  pickCode: string;
+  userAgent?: string;
+  cacheMin?: number;
+}): Promise<{
+  ok: boolean;
+  url?: string;
+  fileName?: string;
+  fileSize?: number;
+  cached?: boolean;
+  effectiveUa?: string;
+  error?: string;
+}> {
+  const pc = params.pickCode.trim();
+  if (!isValidPickCode(pc)) {
+    return { ok: false, error: '无效的文件 pickcode' };
+  }
+  if (!params.cookie.trim()) {
+    return { ok: false, error: '未登录 115 网盘，无法获取原画直链' };
+  }
+
+  const effectiveUa = sanitizeClientUserAgent(params.userAgent);
+  const uaHash = crypto.createHash('sha1').update(effectiveUa).digest('hex').slice(0, 16);
+  const cacheKey = `${pc}::${uaHash}`;
+  const now = Date.now();
+
+  const hit = proDirectLinkCache.get(cacheKey);
+  if (hit && hit.expiresAt > now) {
+    return {
+      ok: true,
+      url: hit.url,
+      fileName: hit.fileName,
+      fileSize: hit.fileSize,
+      cached: true,
+      effectiveUa,
+    };
+  }
+
+  try {
+    const key16 = m115GenerateKey();
+    const payloadJson = JSON.stringify({ pickcode: pc });
+    const encodedData = m115Encode(Buffer.from(payloadJson, 'utf8'), key16);
+    const ts = Math.floor(now / 1000);
+
+    const res = await fetch(`https://proapi.115.com/app/chrome/downurl?t=${ts}`, {
+      method: 'POST',
+      headers: {
+        Cookie: params.cookie,
+        'User-Agent': effectiveUa,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json;charset=UTF-8',
+      },
+      body: `data=${encodeURIComponent(encodedData)}`,
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const json = (await res.json().catch(() => null)) as {
+      state?: boolean;
+      msg?: string;
+      errno?: number;
+      data?: string;
+    } | null;
+
+    if (!json?.state || typeof json.data !== 'string' || !json.data) {
+      return {
+        ok: false,
+        effectiveUa,
+        error: json?.msg || `115 ProAPI 直链接口返回失败 (HTTP ${res.status}, errno=${json?.errno ?? 'unknown'})`,
+      };
+    }
+
+    let decodedObj: Record<
+      string,
+      {
+        file_name?: string;
+        file_size?: number | string;
+        pick_code?: string;
+        url?: { url?: string; client?: number; oss_id?: string } | false | null;
+      }
+    >;
+    try {
+      const plain = m115Decode(json.data, key16).toString('utf8');
+      decodedObj = JSON.parse(plain);
+    } catch (decErr) {
+      return {
+        ok: false,
+        effectiveUa,
+        error: `115 ProAPI 响应解密失败：${(decErr as Error).message}`,
+      };
+    }
+
+    let chosenUrl = '';
+    let fileName = '';
+    let fileSize = 0;
+
+    if (decodedObj && typeof decodedObj === 'object') {
+      for (const item of Object.values(decodedObj)) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.url && typeof item.url === 'object' && typeof item.url.url === 'string' && item.url.url.trim()) {
+          chosenUrl = item.url.url.trim();
+          fileName = String(item.file_name || '');
+          fileSize = Number(item.file_size || 0);
+          break;
+        }
+      }
+    }
+
+    if (!chosenUrl || !isSafeRedirectCdnUrl(chosenUrl)) {
+      return {
+        ok: false,
+        effectiveUa,
+        error: '115 未返回有效原画直链（文件可能已被删除、移入回收站或触发临时风控）',
+      };
+    }
+
+    // Respect 115 signed URL expiry parameter `t=<unixSec>` if present, minus a 120s safety margin
+    let ttlMs = Math.max(5, Math.min(90, Number(params.cacheMin || 50))) * 60 * 1000;
+    try {
+      const parsedCdn = new URL(chosenUrl);
+      const expSec = Number(parsedCdn.searchParams.get('t') || 0);
+      if (expSec > ts + 180) {
+        const safeRemainingMs = (expSec - ts - 120) * 1000;
+        ttlMs = Math.min(ttlMs, safeRemainingMs);
+      }
+    } catch {
+      // ignore
+    }
+
+    const entry: DirectLinkCacheEntry = {
+      url: chosenUrl,
+      fileName,
+      fileSize,
+      expiresAt: now + Math.max(60_000, ttlMs),
+    };
+    proDirectLinkCache.set(cacheKey, entry);
+
+    if (proDirectLinkCache.size > 3000) {
+      for (const [k, v] of proDirectLinkCache.entries()) {
+        if (v.expiresAt <= now) proDirectLinkCache.delete(k);
+      }
+    }
+
+    return {
+      ok: true,
+      url: entry.url,
+      fileName: entry.fileName,
+      fileSize: entry.fileSize,
+      cached: false,
+      effectiveUa,
+    };
+  } catch (err) {
+    return { ok: false, effectiveUa, error: (err as Error).message };
+  }
+}
+
+/**
+ * Legacy fallback: Resolves a 115 CDN direct-download URL via webapi.115.com/files/download (small files only).
  */
 export async function resolve115DirectUrlReal(params: {
   cookie: string;

@@ -6,6 +6,7 @@ import {
   Database,
   Download,
   Folder,
+  Globe,
   KeyRound,
   Lock,
   Play,
@@ -931,16 +932,116 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
               </label>
             </div>
 
+            {/* Emby 302 Reverse Proxy Entry (True Zero-Bandwidth Original-Quality Direct Link) */}
+            <div className="space-y-4 border-t border-slate-200 pt-6 dark:border-slate-800">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <Globe className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    Emby 302 反向代理入口（零带宽原画直连）
+                  </h3>
+                  <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                    在独立端口完整反代上方 Emby 界面、API 与 WebSocket；在浏览器或 Infuse / VidHub / SenPlayer / Hills / 小秘 等客户端改连此端口，打开即是完整 Emby，点击播放 115 STRM 影片时自动透传客户端 UA 并 302 直连 115 原画 CDN，视频流量不经过部署机。
+                  </p>
+                </div>
+                {cfg.emby_proxy_status && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium ${
+                        cfg.emby_proxy_status.listening
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                          : cfg.emby_proxy_status.lastError
+                            ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          cfg.emby_proxy_status.listening
+                            ? 'bg-emerald-500'
+                            : cfg.emby_proxy_status.lastError
+                              ? 'bg-rose-500'
+                              : 'bg-slate-400'
+                        }`}
+                      />
+                      {cfg.emby_proxy_status.listening
+                        ? `运行中 :${cfg.emby_proxy_status.port}`
+                        : cfg.emby_proxy_status.lastError
+                          ? '启动异常'
+                          : '未开启'}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-3">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">启用 Emby 302 反代端口</span>
+                  <select
+                    value={form.emby_proxy_enable ? 'true' : 'false'}
+                    onChange={(e) => setForm({ ...form, emby_proxy_enable: e.target.value === 'true' })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="true">开启（保存后立即监听，无需重启）</option>
+                    <option value="false">关闭</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 反代监听端口</span>
+                  <input
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    value={form.emby_proxy_port ?? 8095}
+                    onChange={(e) => setForm({ ...form, emby_proxy_port: Number(e.target.value) })}
+                    placeholder="8095"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">上游 Emby 目标</span>
+                  <div className="flex h-[34px] items-center rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-600 truncate dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                    {form.emby_url || '请先在上方填写 Emby 地址'}
+                  </div>
+                </div>
+              </div>
+
+              {cfg.emby_proxy_status?.lastError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                  {cfg.emby_proxy_status.lastError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 sm:px-4 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                <div className="min-w-0 break-all font-mono text-[11px]">
+                  Emby 客户端连接地址：
+                  <strong className="ml-1 text-slate-900 dark:text-slate-100">
+                    http://&lt;你的NAS或服务器IP&gt;:{form.emby_proxy_port || 8095}
+                  </strong>
+                  <span className="ml-2 text-slate-500">（Docker 部署请确认已映射 {form.emby_proxy_port || 8095}:{form.emby_proxy_port || 8095}）</span>
+                </div>
+                {cfg.emby_proxy_status?.listening && (
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-slate-500">
+                    <span>302 直连 <strong className="text-emerald-600 dark:text-emerald-400">{cfg.emby_proxy_status.redirects302}</strong></span>
+                    <span>缓存命中 <strong className="text-slate-800 dark:text-slate-200">{cfg.emby_proxy_status.cacheHits}</strong></span>
+                    <span>反代请求 <strong className="text-slate-800 dark:text-slate-200">{cfg.emby_proxy_status.proxied}</strong></span>
+                  </div>
+                )}
+              </div>
+            </div>
+
             {/* Built-in STRM generation + 115 302 Direct-Link Playback Accelerator */}
             <div className="space-y-4 border-t border-slate-200 pt-6 dark:border-slate-800">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
+                <div className="min-w-0 flex-1">
                   <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
                     <Zap className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                    STRM 自动生成与 115 302 直链加速
+                    STRM 自动生成与 115 原画 302 加速
                   </h3>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    每次 115 归档自动在本地写入同名 <code className="font-mono">.strm</code> 文件；Emby / Infuse 播放时直连 CloudSub 签名接口，实时缓存并 302 跳转至 115 CDN 满速播放，无需再额外部署中转加速。
+                  <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                    每次 115 归档自动写入同名 <code className="font-mono">.strm</code> 文件；默认采用 115 客户端原画直链协议（<code className="font-mono">proapi</code>）并透传播放器真实 UA，直接返回 302 跳转至 115 CDN 满速播放 4K REMUX 原盘，不经过部署机流量。
                   </p>
                 </div>
                 <button
@@ -967,7 +1068,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                   </select>
                 </label>
                 <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">播放加速模式</span>
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">STRM 接口播放模式</span>
                   <select
                     value={form.strm_redirect_mode || '302'}
                     onChange={(e) =>
@@ -978,8 +1079,8 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                     }
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
                   >
-                    <option value="302">302 直链重定向（满速不占本机带宽·推荐）</option>
-                    <option value="proxy">服务端流代理（客户端无法直连 115 时启用）</option>
+                    <option value="302">302 原画直链重定向（零本机带宽·推荐）</option>
+                    <option value="proxy">服务端原画流代理（客户端无法直连 115 时启用）</option>
                   </select>
                 </label>
                 <label className="space-y-1.5">
@@ -987,7 +1088,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                   <input
                     type="number"
                     min={5}
-                    max={180}
+                    max={90}
                     value={form.strm_cache_min ?? 50}
                     onChange={(e) => setForm({ ...form, strm_cache_min: Number(e.target.value) })}
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
@@ -1020,7 +1121,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                 </label>
                 <label className="space-y-1.5">
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                    302 加速服务地址（填 Emby / 播放器可访问的 CloudSub 地址）
+                    .strm 内部播放地址前缀
                   </span>
                   <input
                     value={form.strm_base_url || ''}
@@ -1029,7 +1130,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
                   <span className="block text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                    与控制页同端口（3000）可直接生效（播放接口已免后台登录并独立 HMAC 签名）；切勿对局域网/外网播放器填 127.0.0.1。若需公网隔离后台，可配置环境变量 STRM_PORT=3001 启用独立播放端口。
+                    若通过上方 Emby 302 反代端口（如 8095）播放，反代层会自动改写并 302 直连 115，无需暴露 3000 控制端口；若直连 Emby 8096 播放，请填写局域网/公网可达地址（勿填 127.0.0.1）。
                   </span>
                 </label>
               </div>
