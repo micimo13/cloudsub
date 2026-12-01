@@ -81,9 +81,56 @@ async function startServer() {
   // Optional Web Panel Password Protection (CLOUDSUB_WEB_PASSWORD)
   // Uses server-verified HMAC Bearer tokens held only in client JS memory.
   // =========================================================================
-  const sessionSignKey = crypto.randomBytes(32);
-  const revokedSessions = new Set<string>();
+  // -------------------------------------------------------------------------
+  // 会话签名密钥与登录状态簿记
+  //
+  // 密钥持久化在 SQLite 的 kv 表里：进程重启 / 容器重建后不再把所有人的登录态清空。
+  // 它与 secrets 表处于同一信任域（同一个 DB 文件已存 115 cookie 等），不额外扩大暴露面。
+  // 数据库不可用时退回进程内随机密钥：功能可用，只是重启后需要重新登录。
+  // -------------------------------------------------------------------------
+  const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const SESSION_SIGN_KEY_KV = 'web_session_sign_key';
+  const MAX_REVOKED_SESSIONS = 5000;
+
+  const loadOrCreateSessionSignKey = (): Buffer => {
+    try {
+      const stored = store.db.getKv<string>(SESSION_SIGN_KEY_KV);
+      if (typeof stored === 'string' && /^[0-9a-f]{64}$/.test(stored)) {
+        return Buffer.from(stored, 'hex');
+      }
+      const fresh = crypto.randomBytes(32);
+      store.db.setKv(SESSION_SIGN_KEY_KV, fresh.toString('hex'));
+      return fresh;
+    } catch {
+      return crypto.randomBytes(32);
+    }
+  };
+
+  const sessionSignKey = loadOrCreateSessionSignKey();
+
+  /** jti -> 该会话自身的过期时间（毫秒）。过期即可安全丢弃，无需长期驻留。 */
+  const revokedSessions = new Map<string, number>();
   const loginFailures = new Map<string, { count: number; resetAt: number }>();
+
+  /**
+   * 清理已自然过期的条目。
+   * 两个表都只会在登录/登出时写入，但之前没有任何淘汰机制：长期运行会单调增长
+   * （每个失败 IP、每次登出的 jti 都永久留在内存里）。
+   */
+  const pruneAuthState = (nowMs: number): void => {
+    for (const [jti, expiresAt] of revokedSessions) {
+      if (expiresAt <= nowMs) revokedSessions.delete(jti);
+    }
+    for (const [ip, rec] of loginFailures) {
+      if (rec.resetAt <= nowMs) loginFailures.delete(ip);
+    }
+    // 防线：即使全部未过期，也不让它无限增长（Map 保持插入顺序，先丢最早登出的）。
+    while (revokedSessions.size > MAX_REVOKED_SESSIONS) {
+      const oldest = revokedSessions.keys().next();
+      if (oldest.done) break;
+      revokedSessions.delete(oldest.value);
+    }
+  };
 
   const isWebAuthRequired = () => Boolean((process.env.CLOUDSUB_WEB_PASSWORD || '').trim());
 
@@ -115,7 +162,7 @@ async function startServer() {
     return '';
   };
 
-  const verifyWebSessionToken = (token: string): { ok: boolean; jti?: string } => {
+  const verifyWebSessionToken = (token: string): { ok: boolean; jti?: string; expMs?: number } => {
     if (!token || !token.includes('.')) return { ok: false };
     const [payload, sig] = token.split('.');
     if (!payload || !sig) return { ok: false };
@@ -132,7 +179,7 @@ async function startServer() {
         return { ok: false };
       }
       if (revokedSessions.has(parsed.jti)) return { ok: false };
-      return { ok: true, jti: parsed.jti };
+      return { ok: true, jti: parsed.jti, expMs: parsed.exp * 1000 };
     } catch {
       return { ok: false };
     }
@@ -156,6 +203,7 @@ async function startServer() {
     }
     const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
     const nowMs = Date.now();
+    pruneAuthState(nowMs);
     const rec = loginFailures.get(ip);
     if (rec && nowMs < rec.resetAt && rec.count >= 8) {
       res.status(429).json({ ok: false, error: '密码错误次数过多，请 10 分钟后再试' });
@@ -177,8 +225,10 @@ async function startServer() {
     const token = extractBearerToken(req);
     const verified = verifyWebSessionToken(token);
     if (verified.ok && verified.jti) {
-      revokedSessions.add(verified.jti);
+      // 记住该 jti 自身的过期时刻：到期后即可从内存丢掉，不必永久驻留。
+      revokedSessions.set(verified.jti, verified.expMs ?? Date.now() + SESSION_TTL_MS);
     }
+    pruneAuthState(Date.now());
     res.json({ ok: true });
   });
 
@@ -217,20 +267,55 @@ async function startServer() {
 
   // =========================================================================
   // External API v1 (/api/ext/*) — constant-time token auth, ro_/rw scopes
+  //
+  // CORS：不再反射任意 Origin。只有「同源」以及显式白名单
+  // （CLOUDSUB_EXT_CORS_ORIGINS，逗号分隔）能拿到 Access-Control-Allow-Origin；
+  // 其余情况不下发该头，由浏览器自行拦截；非浏览器客户端（curl / 服务端调用）不受影响。
+  //
+  // 令牌：只接受 X-CloudSub-Token 请求头。旧实现同时接受 ?token=，
+  // 那会把凭据写进访问日志、Referer、浏览器历史与中间代理 —— 真实泄漏面，已移除。
   // =========================================================================
+  const extCorsAllowlist = (process.env.CLOUDSUB_EXT_CORS_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  const resolveExtCorsOrigin = (req: express.Request): string => {
+    const origin = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+    if (!origin) return '';
+    try {
+      // 同源（含反向代理场景）：Origin 的 host 与本次请求的 Host 一致
+      const originHost = new URL(origin).host;
+      const reqHost = String(req.headers.host || '').trim();
+      if (originHost && reqHost && originHost === reqHost) return origin;
+    } catch {
+      return ''; // 非法 Origin 一律不放行
+    }
+    return extCorsAllowlist.includes(origin) ? origin : '';
+  };
+
   app.use('/api/ext', (req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
+    // 无论是否放行都声明 Vary，避免中间缓存把 A 源的响应发给 B 源
+    res.setHeader('Vary', 'Origin');
+    const allowedOrigin = resolveExtCorsOrigin(req);
+    if (allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-CloudSub-Token');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     }
     if (req.method === 'OPTIONS') {
+      // 未放行的 Origin 同样回 204，只是不带 ACAO —— 交给浏览器拦截，且不泄露差异
       res.status(204).end();
       return;
     }
-    const token = String(req.headers['x-cloudsub-token'] || req.query.token || '');
+    const token = String(req.headers['x-cloudsub-token'] || '').trim();
+    if (!token && String(req.query.token || '').trim()) {
+      res.status(401).json({
+        error:
+          '不再支持用 URL 查询参数传令牌（会泄漏到访问日志 / Referer / 浏览器历史）。请改用 X-CloudSub-Token 请求头。',
+      });
+      return;
+    }
     const verdict = store.verifyExtToken(token);
     if (!verdict.ok) {
       res.status(401).json({ error: verdict.error || 'unauthorized' });
