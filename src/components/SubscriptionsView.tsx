@@ -164,11 +164,11 @@ export function SubscriptionsView({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       {/* Toolbar */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-1 items-center gap-2">
-          <div className="relative flex-1 sm:max-w-sm">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-nowrap">
+          <div className="relative min-w-0 flex-1 sm:max-w-sm">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
               value={kw}
@@ -181,7 +181,7 @@ export function SubscriptionsView({
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
             aria-label="排序方式"
-            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+            className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
           >
             <option value="time_desc">最近加入</option>
             <option value="missing_desc">缺集优先</option>
@@ -189,7 +189,7 @@ export function SubscriptionsView({
           </select>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => openFeedModal()}
@@ -299,8 +299,8 @@ export function SubscriptionsView({
                     </div>
 
                     {/* Slim Episode Coverage Bar */}
-                    <div className="flex items-center gap-3 pt-0.5">
-                      <div className="h-1.5 w-40 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-0.5">
+                      <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-100 sm:w-40 dark:bg-slate-800">
                         <div
                           className={`h-full rounded-full transition-all ${
                             pct === 100
@@ -320,7 +320,7 @@ export function SubscriptionsView({
                   </div>
 
                   {/* Row Actions */}
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
                       disabled={pollingId === sub.id}

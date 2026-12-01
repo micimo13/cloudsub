@@ -315,7 +315,7 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
             return (
               <div
                 key={item.id}
-                className={`flex flex-col gap-5 p-5 transition-colors lg:flex-row lg:items-start ${
+                className={`flex flex-col gap-4 p-3.5 transition-colors sm:gap-5 sm:p-5 lg:flex-row lg:items-start ${
                   isDead ? 'bg-rose-50/30 dark:bg-rose-950/10' : ''
                 }`}
               >
@@ -330,7 +330,7 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
 
                 <div className="min-w-0 flex-1 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                         {item.title}
                       </h3>
@@ -339,19 +339,21 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
                         {(item.score * 100).toFixed(0)}%
                       </span>
                       {isAlive ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
-                          <CheckCircle2 className="h-3 w-3" />
-                          {item.link_check_msg || '链接有效'}
+                        <span className="inline-flex max-w-full items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 break-words dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3 shrink-0" />
+                          <span className="break-words">{item.link_check_msg || '链接有效'}</span>
                         </span>
                       ) : isDead ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
-                          <XCircle className="h-3 w-3" />
-                          已失效{item.link_check_msg ? `：${item.link_check_msg}` : ''}
+                        <span className="inline-flex max-w-full items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 break-words dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                          <XCircle className="h-3 w-3 shrink-0" />
+                          <span className="break-words">
+                            已失效{item.link_check_msg ? `：${item.link_check_msg}` : ''}
+                          </span>
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                          <HelpCircle className="h-3 w-3" />
-                          {item.link_check_msg || '尚未验活'}
+                        <span className="inline-flex max-w-full items-center gap-1 rounded border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 break-words dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          <HelpCircle className="h-3 w-3 shrink-0" />
+                          <span className="break-words">{item.link_check_msg || '尚未验活'}</span>
                         </span>
                       )}
                     </div>
@@ -636,7 +638,7 @@ export function SuspectView({
             key={item.id}
             className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
           >
-            <div className="flex flex-col gap-4 p-5 lg:flex-row lg:items-start">
+            <div className="flex flex-col gap-4 p-3.5 sm:p-5 lg:flex-row lg:items-start">
               <PosterArtwork
                 src={item.poster}
                 title={item.title}
@@ -804,7 +806,7 @@ export function SuspectView({
 
             {/* Expandable Candidate Samples & Gate-by-Gate Inspection Panel */}
             {isExpanded && (
-              <div className="border-t border-slate-200 bg-slate-50/60 px-5 py-4 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="border-t border-slate-200 bg-slate-50/60 px-3.5 py-3.5 sm:px-5 sm:py-4 dark:border-slate-800 dark:bg-slate-950/60">
                 <div className="mb-3 flex items-center justify-between">
                   <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                     被拦截 / 未命中候选取样（可直接查看原分享页、逐项核对闸口或人工强制转存）
@@ -869,7 +871,7 @@ export function SuspectView({
                                     <span
                                       key={`${g.name}-${gi}`}
                                       title={g.detail}
-                                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${
+                                      className={`inline-flex max-w-full items-start gap-1 rounded border px-1.5 py-0.5 text-[10px] break-all ${
                                         g.passed
                                           ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300'
                                           : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300'

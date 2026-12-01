@@ -397,9 +397,9 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
   ];
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+        <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
           {tabs.map((t) => (
             <button
               key={t.id}
@@ -421,7 +421,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
             type="button"
             disabled={saving}
             onClick={handleSaveSettings}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
           >
             <Save className="h-3.5 w-3.5" />
             {saving ? '保存中…' : '保存全部设置'}
@@ -429,7 +429,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
         )}
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+      <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
         {tab === 'cloud' && (
           <div className="space-y-6">
             <CloudQrLoginPanel cfg={cfg} onRefresh={onRefresh} onToast={onToast} />
@@ -609,12 +609,12 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                 </label>
               </div>
 
-              <div className="mt-4 flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-950">
-                <div className="flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-400">
-                  <Database className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
-                  <span>
+              <div className="mt-4 flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-4 dark:border-slate-800 dark:bg-slate-950">
+                <div className="flex min-w-0 items-start gap-2.5 text-xs text-slate-600 sm:items-center dark:text-slate-400">
+                  <Database className="mt-0.5 h-4 w-4 shrink-0 text-sky-600 sm:mt-0 dark:text-sky-400" />
+                  <span className="min-w-0 break-all">
                     SQLite 持久化路径：
-                    <code className="ml-1 font-mono text-slate-800 dark:text-slate-200">
+                    <code className="ml-1 font-mono break-all text-slate-800 dark:text-slate-200">
                       {cfg.db_path || 'data/cloudsub.db'}
                     </code>
                   </span>
@@ -727,8 +727,8 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                             <span className={`font-semibold ${badge}`}>[{label}]</span>
                             <span className="font-medium text-slate-800 dark:text-slate-200">{it.label}</span>
                           </div>
-                          <div className="flex items-center gap-2 text-slate-600 dark:text-slate-400">
-                            <span className="truncate max-w-md">{it.detail}</span>
+                          <div className="flex min-w-0 items-center gap-2 text-slate-600 dark:text-slate-400">
+                            <span className="min-w-0 break-all sm:truncate sm:max-w-md">{it.detail}</span>
                             {it.latencyMs !== undefined && (
                               <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
                                 {it.latencyMs}ms
@@ -1086,7 +1086,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 sm:px-4 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
                 <span>
                   当前已生成 STRM 文件：
                   <strong className="ml-1 font-mono tabular-nums text-slate-900 dark:text-slate-100">
@@ -1094,7 +1094,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                   </strong>{' '}
                   个
                 </span>
-                <span className="font-mono text-[11px] text-slate-500">
+                <span className="min-w-0 break-all font-mono text-[11px] text-slate-500">
                   播放入口：{(form.strm_base_url || 'http://127.0.0.1:3000').replace(/\/+$/, '')}/api/strm/play?pc=…&amp;sign=…
                 </span>
               </div>
@@ -1104,7 +1104,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
 
         {tab === 'jobs' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   内置巡检与定时任务
@@ -1113,7 +1113,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
                   覆盖总巡检、Emby 媒体库定时读取、115 每日自动签到、跳过错漏、空目录与过期暂存清理、STRM 全量同步与 AI 归纳。
                 </p>
               </div>
-              <span className="font-mono text-xs text-emerald-600 dark:text-emerald-400">
+              <span className="font-mono text-xs text-emerald-600 shrink-0 dark:text-emerald-400">
                 调度器状态：{cfg.jobs_enable ? '运行中' : '已暂停'}
               </span>
             </div>
@@ -1158,14 +1158,14 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
         {tab === 'ai' && (
           <div className="space-y-6">
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   OpenAI 兼容 LLM（擦边匹配核验 / 巡检归纳）
                 </h3>
                 <button
                   type="button"
                   onClick={handleTestLlm}
-                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   测试连通
                 </button>

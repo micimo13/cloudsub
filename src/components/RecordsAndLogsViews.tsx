@@ -51,10 +51,10 @@ export function FoundView({ subs, initialItems }: FoundViewProps) {
   }, [only, subId]);
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
             {[
               { id: 'all', label: '全部记录' },
               { id: 'transferred', label: '转存归档' },
@@ -301,15 +301,15 @@ export function EmbyLibraryView({
   });
 
   return (
-    <div className="space-y-5">
-      {/* Top Dual-Tab Switcher + Emby Connection Actions */}
-      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+    <div className="min-w-0 space-y-5">
+      {/* Top Sub-Tab Switcher + Emby Connection Actions */}
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5 sm:gap-3">
+          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
             <button
               type="button"
               onClick={() => setSubTab('library')}
-              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3.5 ${
                 subTab === 'library'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -320,7 +320,7 @@ export function EmbyLibraryView({
             <button
               type="button"
               onClick={() => setSubTab('ingested')}
-              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3.5 ${
                 subTab === 'ingested'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -331,7 +331,7 @@ export function EmbyLibraryView({
             <button
               type="button"
               onClick={() => setSubTab('covers')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3.5 ${
                 subTab === 'covers'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -343,7 +343,7 @@ export function EmbyLibraryView({
             <button
               type="button"
               onClick={() => setSubTab('rectify')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3.5 ${
                 subTab === 'rectify'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -353,7 +353,7 @@ export function EmbyLibraryView({
               库矫正与核验
             </button>
           </div>
-          <div className="text-xs text-slate-500 dark:text-slate-400">
+          <div className="min-w-0 break-all text-xs text-slate-500 dark:text-slate-400">
             <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
               {totalFiles.toLocaleString()}
             </span>{' '}
@@ -361,7 +361,7 @@ export function EmbyLibraryView({
             {embyUrl ? (
               <>
                 <span className="mx-1.5" aria-hidden="true">·</span>
-                <span className="font-mono">{embyUrl}</span>
+                <span className="font-mono break-all">{embyUrl}</span>
               </>
             ) : null}
           </div>
@@ -392,14 +392,14 @@ export function EmbyLibraryView({
       {/* Category Filter + Search Bar (hidden in Cover Studio / Rectify mode) */}
       {subTab !== 'covers' && subTab !== 'rectify' && (
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
             {(['all', '电影', '剧集', '动漫', '纪录片'] as const).map((cat) => (
               <button
                 key={cat}
                 type="button"
                 onClick={() => setCategory(cat)}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3 ${
                   category === cat
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -693,9 +693,9 @@ export function LogsView({ initialLogs }: LogsViewProps) {
     : logs;
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+        <div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
           {(['DEBUG', 'INFO', 'WARN', 'ERROR'] as LogLevel[]).map((lv) => (
             <button
               key={lv}

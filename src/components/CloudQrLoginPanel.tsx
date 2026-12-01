@@ -361,10 +361,10 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
 
       <div className="grid gap-5 lg:grid-cols-2">
         {/* 115 QR & Credential Panel */}
-        <div className="flex flex-col justify-between space-y-4 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+        <div className="min-w-0 flex flex-col justify-between space-y-4 rounded-xl border border-slate-200 p-3.5 sm:p-4 dark:border-slate-800">
           <div className="space-y-3.5">
-            <div className="flex items-start justify-between gap-3">
-              <div>
+            <div className="flex flex-wrap items-start justify-between gap-2.5">
+              <div className="min-w-0">
                 <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
                   <Smartphone className="h-4 w-4 text-sky-600 dark:text-sky-400" />
                   115 网盘扫码登录
@@ -397,7 +397,7 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
               </div>
 
               {cfg.has_115cookie && (
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     disabled={checkingIn115}
@@ -585,10 +585,10 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
         </div>
 
         {/* Aliyunpan QR & Credential Panel */}
-        <div className="flex flex-col justify-between space-y-4 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+        <div className="min-w-0 flex flex-col justify-between space-y-4 rounded-xl border border-slate-200 p-3.5 sm:p-4 dark:border-slate-800">
           <div className="space-y-3.5">
-            <div className="flex items-start justify-between gap-3">
-              <div>
+            <div className="flex flex-wrap items-start justify-between gap-2.5">
+              <div className="min-w-0">
                 <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
                   <QrCode className="h-4 w-4 text-sky-600 dark:text-sky-400" />
                   阿里云盘扫码登录

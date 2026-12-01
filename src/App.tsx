@@ -537,7 +537,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="flex min-h-screen w-full overflow-x-clip bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <aside className="hidden w-64 shrink-0 border-r border-slate-200 bg-white lg:block dark:border-slate-800 dark:bg-slate-900">
         <div className="sticky top-0 h-screen">{renderSidebarContent()}</div>
       </aside>
@@ -557,8 +557,8 @@ export default function App() {
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-xs sm:px-8 dark:border-slate-800 dark:bg-slate-900/95">
-          <div className="flex min-w-0 items-center gap-3">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-3 backdrop-blur-xs sm:gap-4 sm:px-8 dark:border-slate-800 dark:bg-slate-900/95">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
@@ -580,7 +580,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             {authRequired && authenticated && (
               <button
                 type="button"
@@ -604,7 +604,7 @@ export default function App() {
               type="button"
               disabled={syncing}
               onClick={handleSyncLibrary}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 sm:px-4 dark:bg-sky-600 dark:hover:bg-sky-500"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
               {syncing ? '读取中…' : '读取 Emby 库'}
@@ -612,7 +612,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 space-y-6 px-4 py-6 sm:px-8">
+        <main className="mx-auto w-full min-w-0 max-w-7xl flex-1 space-y-6 px-3.5 py-5 sm:px-8 sm:py-6">
           <div className="space-y-4">
             <p className="text-sm text-slate-600 dark:text-slate-400">{meta.subtitle}</p>
 
@@ -620,7 +620,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setTab('subs')}
-                className="px-5 py-3.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                className="px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:px-5 sm:py-3.5 dark:hover:bg-slate-800/50"
               >
                 <div className="text-xs text-slate-500 dark:text-slate-400">追更中订阅</div>
                 <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
@@ -630,7 +630,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setTab('pending')}
-                className="px-5 py-3.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                className="border-l border-slate-200 px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:border-l-0 sm:px-5 sm:py-3.5 dark:border-slate-800 dark:hover:bg-slate-800/50"
               >
                 <div className="text-xs text-slate-500 dark:text-slate-400">待确认候选</div>
                 <div
@@ -646,7 +646,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setTab('emby')}
-                className="px-5 py-3.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                className="px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:px-5 sm:py-3.5 dark:hover:bg-slate-800/50"
               >
                 <div className="text-xs text-slate-500 dark:text-slate-400">Emby 库文件</div>
                 <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
@@ -656,7 +656,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setTab('found')}
-                className="px-5 py-3.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                className="border-l border-slate-200 px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:border-l-0 sm:px-5 sm:py-3.5 dark:border-slate-800 dark:hover:bg-slate-800/50"
               >
                 <div className="text-xs text-slate-500 dark:text-slate-400">自动归档入库</div>
                 <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-sky-600 dark:text-sky-400">
@@ -762,11 +762,11 @@ export default function App() {
         onToast={pushToast}
       />
 
-      <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex max-w-sm flex-col gap-2">
+      <div className="pointer-events-none fixed inset-x-3 bottom-4 z-50 flex flex-col gap-2 sm:inset-x-auto sm:bottom-5 sm:right-5 sm:max-w-sm">
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-center gap-2 rounded-lg border px-4 py-3 text-xs font-medium shadow-lg ${
+            className={`pointer-events-auto flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs font-medium shadow-lg break-words sm:px-4 sm:py-3 ${
               t.tone === 'error'
                 ? 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200'
                 : 'border-slate-200 bg-white text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100'

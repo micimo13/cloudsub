@@ -98,9 +98,9 @@ export function MatcherSandboxView({ subs, onToast, onRefresh }: MatcherSandboxV
   };
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       {/* 6-Step Direct Pipeline Reference Bar */}
-      <div className="grid grid-cols-2 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white sm:grid-cols-6 sm:divide-x sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+      <div className="grid grid-cols-2 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white sm:grid-cols-3 lg:grid-cols-6 lg:divide-x lg:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
         {[
           { step: '01', name: 'PanSou 检索', desc: '115 / 阿里云盘寻源' },
           { step: '02', name: '匹配与查重', desc: 'Emby 库存对比' },
@@ -109,7 +109,7 @@ export function MatcherSandboxView({ subs, onToast, onRefresh }: MatcherSandboxV
           { step: '05', name: '自动分类', desc: '4 大类 + 二级分区' },
           { step: '06', name: 'Emby 入库', desc: '自动刷新+写记录' },
         ].map((item) => (
-          <div key={item.step} className="px-4 py-3">
+          <div key={item.step} className="px-3.5 py-3 sm:px-4">
             <div className="font-mono text-[11px] font-semibold text-sky-600 dark:text-sky-400">
               {item.step}. {item.name}
             </div>
@@ -119,7 +119,7 @@ export function MatcherSandboxView({ subs, onToast, onRefresh }: MatcherSandboxV
       </div>
 
       {/* Live Matcher, Renaming & Classification Evaluator */}
-      <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+      <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white p-3.5 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -286,8 +286,8 @@ export function MatcherSandboxView({ subs, onToast, onRefresh }: MatcherSandboxV
                 {result.archive_path}
               </div>
               <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-                <span>剥离规格后主干：{result.stripped_note || '—'}</span>
-                <span>保留规格标签：{result.tag_string || '无'}</span>
+                <span className="break-all">剥离规格后主干：{result.stripped_note || '—'}</span>
+                <span className="break-all">保留规格标签：{result.tag_string || '无'}</span>
               </div>
             </div>
 
@@ -322,8 +322,8 @@ export function MatcherSandboxView({ subs, onToast, onRefresh }: MatcherSandboxV
       <LibraryRectifyPanel onToast={onToast} onRefresh={onRefresh} />
 
       {/* Archive Ledger & Direct Maintenance Ops */}
-      <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+      <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-col gap-3 border-b border-slate-200 px-3.5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5 sm:py-4 dark:border-slate-800">
           <div>
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               自动分类归档台账与存量整理

@@ -484,11 +484,11 @@ export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
 
       {/* Main 2-Column Cover Studio */}
       {activeView && activeRecipe ? (
-        <div className="grid gap-5 lg:grid-cols-[minmax(0,1.35fr)_420px] lg:items-start">
+        <div className="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,1.35fr)_420px] lg:items-start">
           {/* Left Column: 16:9 HD Preview Canvas + Actions + Poster Pool */}
-          <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
             {/* Live 16:9 Canvas Stage */}
-            <div className="p-5">
+            <div className="p-3.5 sm:p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 text-xs text-slate-500 dark:text-slate-400">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="font-semibold text-slate-900 dark:text-slate-100">{activeView.name}</span>
@@ -557,7 +557,7 @@ export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
             </div>
 
             {/* Poster Material Picker Tray */}
-            <div className="border-t border-slate-200 p-5 dark:border-slate-800">
+            <div className="border-t border-slate-200 p-3.5 sm:p-5 dark:border-slate-800">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
                 <div>
                   <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -568,8 +568,8 @@ export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+                <div className="flex max-w-full flex-wrap items-center gap-2">
+                  <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
                     {(
                       [
                         { id: 'random', label: '随机换图' },
@@ -649,7 +649,7 @@ export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
                   该媒体库暂未读取到海报，可点击右上角「上传本地图」或直接使用纯排版/渐变底板。
                 </div>
               ) : (
-                <div className="grid grid-cols-4 gap-2.5 sm:grid-cols-6">
+                <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-2.5 md:grid-cols-6">
                   {activeView.posters.map((p) => {
                     const orderIdx = effectiveSelectedIds.indexOf(p.id);
                     const isChecked = orderIdx >= 0;
@@ -703,10 +703,10 @@ export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
           </div>
 
           {/* Right Column: Modular Mix-and-Match Inspector */}
-          <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
             {/* 4-Tab Segmented Switcher */}
             <div className="border-b border-slate-200 p-3 dark:border-slate-800">
-              <div className="grid grid-cols-4 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 sm:grid-cols-4 dark:bg-slate-800">
                 {(
                   [
                     { id: 'presets', label: '预设', icon: Sparkles },
@@ -736,7 +736,7 @@ export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
               </div>
             </div>
 
-            <div className="space-y-5 p-5">
+            <div className="space-y-5 p-3.5 sm:p-5">
               {/* Tab 1: One-Click Presets */}
               {inspectorTab === 'presets' && (
                 <div className="space-y-4">

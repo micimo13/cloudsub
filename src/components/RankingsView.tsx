@@ -66,11 +66,11 @@ export function RankingsView({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       {/* Filter & Search Bar */}
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
             {[
               { id: 'all', label: '全部影视' },
               { id: 'tv', label: '热门剧集' },
@@ -92,7 +92,7 @@ export function RankingsView({
           </div>
 
           {!activeQuery && (
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+            <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
               {[
                 { id: 'trending', label: '本周趋势' },
                 { id: 'popular', label: '高分口碑' },
@@ -165,7 +165,7 @@ export function RankingsView({
 
       {/* Poster Grid */}
       {loading ? (
-        <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-5 lg:grid-cols-4 xl:grid-cols-5">
           {Array.from({ length: 5 }).map((_, i) => (
             <div
               key={i}
@@ -184,7 +184,7 @@ export function RankingsView({
           <p className="text-sm text-slate-500 dark:text-slate-400">暂无匹配榜单条目</p>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-5 lg:grid-cols-4 xl:grid-cols-5">
           {items.map((item) => {
             const existingSub = subByTmdb.get(item.tmdb_id);
             return (

@@ -246,7 +246,7 @@ export function MediaDetailModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top bar */}
-        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 sm:px-6 sm:py-4 dark:border-slate-800">
           <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
             <span>{media.media_type === 'movie' ? '电影详情' : '剧集详情'}</span>
             <span aria-hidden="true">/</span>
@@ -263,7 +263,7 @@ export function MediaDetailModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
           <div className="flex flex-col gap-6 sm:flex-row">
             <PosterArtwork
               src={poster}
@@ -399,8 +399,8 @@ export function MediaDetailModal({
           </div>
 
           {/* Sub-navigation inside modal */}
-          <div className="mt-6 flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 pb-3 dark:border-slate-800">
+            <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
               <button
                 type="button"
                 onClick={() => setActivePanel('resources')}
@@ -608,7 +608,7 @@ export function MediaDetailModal({
                   </select>
                 </label>
               </div>
-              <div className="flex items-center justify-between pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   资源标题包含 <code className="font-mono">tmdb={media.tmdb_id}</code> 时将直接命中最高优先级。
                 </p>

@@ -373,11 +373,11 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
   };
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       {/* Control Card: Full Library vs Multi-Path Manual Verification */}
-      <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+      <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white p-3.5 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 115 媒体库扫描矫正与人工核验
@@ -392,8 +392,8 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+          <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto lg:shrink-0">
+            <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
               <button
                 type="button"
                 disabled={isBusy}
@@ -480,7 +480,7 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
               </div>
             </div>
 
-            <div className="mt-2 truncate font-mono text-[11px] text-slate-700 dark:text-slate-300">
+            <div className="mt-2 break-all font-mono text-[11px] text-slate-700 dark:text-slate-300">
               当前位置：{taskState.currentPath || '/'}
             </div>
 
@@ -544,7 +544,7 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                 {taskState.recentEvents.slice(0, 4).map((ev, i) => (
                   <div
                     key={`${ev.ts}-${i}`}
-                    className="truncate text-[11px] text-slate-600 dark:text-slate-300"
+                    className="break-all text-[11px] text-slate-600 sm:truncate dark:text-slate-300"
                   >
                     <span className="mr-2 font-mono text-slate-400">
                       {new Date(ev.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
@@ -594,15 +594,15 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                 {selectedRoots.map((root) => (
                   <div
                     key={root.cid}
-                    className="inline-flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-xs text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200"
+                    className="inline-flex max-w-full items-start gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-xs text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200"
                   >
-                    <FolderOpen className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
-                    <span className="font-mono">{root.path}</span>
+                    <FolderOpen className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                    <span className="min-w-0 break-all font-mono">{root.path}</span>
                     <button
                       type="button"
                       onClick={() => toggleRootSelection(root)}
                       aria-label={`移除 ${root.path}`}
-                      className="rounded p-0.5 text-sky-600 hover:bg-sky-200/60 dark:text-sky-300 dark:hover:bg-sky-500/20"
+                      className="shrink-0 rounded p-0.5 text-sky-600 hover:bg-sky-200/60 dark:text-sky-300 dark:hover:bg-sky-500/20"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -822,13 +822,13 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative">
+                  <div className="relative w-full sm:w-44">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                     <input
                       value={kwFilter}
                       onChange={(e) => setKwFilter(e.target.value)}
                       placeholder="筛选片名或路径…"
-                      className="w-44 rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                   </div>
                   <button
@@ -861,8 +861,103 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                 </div>
               </div>
 
-              {/* Issues Table */}
-              <div className="overflow-x-auto">
+              {/* Mobile Stacked Cards (md:hidden) */}
+              <div className="divide-y divide-slate-200 md:hidden dark:divide-slate-800">
+                {filteredItems.map((item: LibraryRectifyItem) => {
+                  const doneState = applyMap[item.id];
+                  const isDone = Boolean(doneState?.ok);
+                  const isChecked = checkedIds.has(item.id);
+                  const meta = KIND_META[item.kind];
+                  return (
+                    <div
+                      key={item.id}
+                      onClick={() => toggleItem(item.id)}
+                      className={`cursor-pointer p-3.5 text-xs transition-colors ${
+                        isDone
+                          ? 'bg-emerald-50/40 dark:bg-emerald-500/5'
+                          : isChecked
+                            ? 'bg-sky-50/40 dark:bg-sky-500/5'
+                            : 'bg-white dark:bg-slate-900'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <div className="pt-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                          {isDone ? (
+                            <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleItem(item.id)}
+                              className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                            />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-block rounded border px-2 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}
+                              >
+                                {meta.label}
+                              </span>
+                              <span className="font-medium text-slate-800 dark:text-slate-200">
+                                {item.actionLabel}
+                              </span>
+                            </div>
+                            <span className="shrink-0">
+                              {doneState ? (
+                                doneState.ok ? (
+                                  <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    已矫正
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400"
+                                    title={doneState.msg}
+                                  >
+                                    <XCircle className="h-3.5 w-3.5" />
+                                    失败
+                                  </span>
+                                )
+                              ) : (
+                                <span className="text-slate-400">待核验</span>
+                              )}
+                            </span>
+                          </div>
+
+                          <div className="font-medium text-slate-900 break-words dark:text-slate-100">
+                            {item.title}
+                            {typeof item.fileCount === 'number' && item.fileCount > 0 ? (
+                              <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400">
+                                ({item.fileCount} 个视频)
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="rounded-lg bg-slate-50 px-2.5 py-2 space-y-1 dark:bg-slate-950/70">
+                            <div className="break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              {item.currentPath}
+                            </div>
+                            <div className="flex items-start gap-1 break-all font-mono text-[11px] text-sky-700 dark:text-sky-300">
+                              <ArrowRight className="mt-0.5 h-3 w-3 shrink-0" />
+                              <span className="min-w-0">{item.targetPath}</span>
+                            </div>
+                          </div>
+
+                          <div className="text-[11px] leading-relaxed text-slate-600 break-words dark:text-slate-300">
+                            {item.reason}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Issues Table */}
+              <div className="hidden overflow-x-auto md:block">
                 <table className="w-full min-w-[840px] border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
@@ -976,16 +1071,16 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
           )}
 
           {/* Safety Footer */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-4 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
-            <div className="flex items-center gap-1.5">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+          <div className="flex flex-wrap items-start justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-[11px] text-slate-500 sm:items-center sm:px-4 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+            <div className="flex min-w-0 items-start gap-1.5 sm:items-center">
+              <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 sm:mt-0 dark:text-emerald-400" />
               <span>
                 扫描完全只读；所有移出/清理操作均移入 115 回收站（可恢复），矫正完成后自动同步 STRM 并刷新 Emby。
               </span>
             </div>
-            <div className="flex items-center gap-1 font-mono">
-              <Trash2 className="h-3 w-3" />
-              <span>范围：{scanResult.scannedRoots.map((r) => r.path).join(' , ')}</span>
+            <div className="flex min-w-0 max-w-full items-start gap-1 font-mono sm:items-center">
+              <Trash2 className="mt-0.5 h-3 w-3 shrink-0 sm:mt-0" />
+              <span className="break-all">范围：{scanResult.scannedRoots.map((r) => r.path).join(' , ')}</span>
             </div>
           </div>
         </div>
