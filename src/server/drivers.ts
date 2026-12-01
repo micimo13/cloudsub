@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { checkHostSafety } from './netGuard.ts';
 import type {
   CloudDirItem,
   DiscoveredSeriesCandidate,
@@ -105,32 +106,10 @@ export function validateServiceUrl(
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, reason: '仅允许 http/https 协议' };
     }
-    const host = parsed.hostname.toLowerCase();
-    // Always block cloud instance metadata endpoints
-    if (
-      host === '169.254.169.254' ||
-      host === 'metadata.google.internal' ||
-      host === 'metadata.goog' ||
-      /^169\.254\./.test(host) ||
-      /^0\./.test(host)
-    ) {
-      return { ok: false, reason: '拒绝访问云元数据或保留网段地址' };
-    }
-    if (!options.allowLan) {
-      if (
-        host === 'localhost' ||
-        host === '::1' ||
-        host.endsWith('.local') ||
-        host.endsWith('.internal') ||
-        /^127\./.test(host) ||
-        /^10\./.test(host) ||
-        /^192\.168\./.test(host) ||
-        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-      ) {
-        return { ok: false, reason: '公网地址不能指向内网或回环地址' };
-      }
-    }
-    return { ok: true };
+    // Delegated to the shared guard: cloud metadata endpoints stay blocked in every
+    // mode, while IPv6 literals (`[::1]`, `[::ffff:127.0.0.1]`) are now decoded
+    // instead of slipping past the literal-prefix comparison.
+    return checkHostSafety(parsed.hostname, { allowLan: Boolean(options.allowLan) });
   } catch {
     return { ok: false, reason: 'URL 格式无效' };
   }

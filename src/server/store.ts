@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { checkHostSafety } from './netGuard.ts';
 import type {
   ArchiveLedgerEntry,
   AuditFinding,
@@ -180,22 +181,10 @@ export function isSafeExternalUrl(rawUrl: string): { ok: boolean; reason?: strin
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, reason: '仅允许 http/https 协议' };
     }
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '::1' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      /^127\./.test(host) ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^169\.254\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      /^0\./.test(host)
-    ) {
-      return { ok: false, reason: '拒绝访问内网、回环或云元数据地址' };
-    }
-    return { ok: true };
+    // Delegated to the shared guard: also unwraps IPv6 brackets (`[::1]`) and
+    // IPv4-mapped forms (`[::ffff:127.0.0.1]`), which the previous literal-prefix
+    // comparison let through.
+    return checkHostSafety(parsed.hostname, { allowLan: false });
   } catch {
     return { ok: false, reason: 'URL 格式无效' };
   }
