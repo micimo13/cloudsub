@@ -188,9 +188,9 @@ const SPECIAL_STRONG_RE =
   /(特别篇|番外篇?|总集篇|(?<![A-Za-z0-9])(?:OVA|OAD)(?:\s*\d{1,2})?(?![A-Za-z0-9])|(?<![A-Za-z0-9])SP(?:\s*\d{1,2})?(?![A-Za-z0-9])|(?<![A-Za-z0-9])E\d{1,4}\.5(?![\d])|第\s*\d{1,4}\.5\s*[集话])/i;
 const SPECIAL_SOFT_RE = /(中章|终章|前传|剧场版)/i;
 
-const CN_NUM: Record<string, number> = {
-  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
-};
+// [xiaoma fix] `CN_NUM` used to live here. It became dead code once parseCnOrdinal()
+// replaced its only consumer below; a flat 一..十 table also cannot express 十一..九十九.
+// Removed to keep a single source of truth for Chinese season ordinals.
 
 /**
  * Parses a season ordinal written in Arabic digits or Chinese numerals.
@@ -269,7 +269,14 @@ export function applyWordsReplace(input: string, customRules: Array<[string, str
   // Normalize "第X季" to Sxx before rule expansion, otherwise the built-in
   // ['第([0-9一二三四五六七八九十]+)季','S$1'] rule emits mixed forms such as "S二",
   // which then leaks into stripped_note / 规则调试 output and breaks exact matches.
+  //
+  // [xiaoma fix] Pure-Arabic input keeps its original padding (第02季 -> S02), which is
+  // exactly what the built-in rule produced before this normalization existed. Without
+  // this guard the padding is silently dropped (第02季 -> S2), and stripped_note feeds
+  // the candidate-similarity pass in matcher.ts (see normCand), so that is a behaviour
+  // change, not cosmetics. Only Chinese numerals need real conversion.
   out = out.replace(/第\s*([0-9一二三四五六七八九十]+)\s*季/g, (whole: string, raw: string) => {
+    if (/^\d+$/.test(raw)) return `S${raw}`;
     const n = parseCnOrdinal(raw);
     return n === null ? whole : `S${n}`;
   });
